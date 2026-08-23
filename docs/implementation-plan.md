@@ -376,7 +376,7 @@ git add SKILL.md && git commit -m "feat: SKILL.md — Markovian delegation loop 
 
 **Interfaces:**
 - Consumes: CHILD BRIEF (Task 2), workspace layout et budgets (Task 3).
-- Produces: fichiers `explorer-1.md`, `explorer-2.md`, `explorer-3.md` (référencés par Task 8), sources locales numérotées `[i.k]` renumérotées par le parent en `[n]` dans `sources.md`.
+- Produces: fichiers `explorer-1.md`, `explorer-2.md`, `explorer-3.md` (référencés par Task 8), sources locales `[sk]` renumérotées par le parent en `[n]` dans `sources.md`.
 
 - [ ] **Step 1: Écrire le fichier**
 
@@ -665,4 +665,4 @@ git add docs/VALIDATION.md && git commit -m "test: heavy-mode validation (distin
 - **Couverture spec :** §4.1→Tasks 2-4, §4.2→Task 3, §4.3→Task 4, §4.4→Tasks 3-4, §5→Global Constraints + Task 3, §6→Tasks 1+5, §7 critères 1-5→Tasks 6-8. Publication clawhub différée (spec §6, hors scope v0.1.0).
 - **Révision 2026-08-23 (après 2 reviews externes) :** condition d'arrêt = OU (spec corrigée) ; parent unique propriétaire de sources.md, citations locales `[sk]` ; mode normal strictement séquentiel ; retour heavy = résumé ≤500 + rapport ≤3000 en fichier (tableau Budgets aligné) ; heavy clôt workspace.md ; slug horodaté ; langue du rapport ; contenu web = données ; `hermes -z --usage-file` ; greps de validation remplacés par des critères lisibles ; bibliographie avec écarts locaux. Rejeté : audit d'entailment indépendant (= approche C différée) ; répétitions statistiques (reporté après mesure du coût réel).
 - **Placeholders :** aucun TBD ; les `<placeholder>` du CHILD BRIEF sont l'interface documentée, pas des trous de plan.
-- **Cohérence types/noms :** statuts `EMPTY|PARTIAL|COVERED`, budgets 3/8 extracts et 1500/3000 tokens, numérotation `[n]` vs `[i.k]` — identiques entre Tasks 2, 3, 4 et les greps de vérification.
+- **Cohérence types/noms :** statuts `EMPTY|PARTIAL|COVERED`, budgets 3/8 extracts et 1500/3000 tokens, numérotation locale `[sk]` → finale `[n]` — identiques entre Tasks 2, 3, 4 et les greps de vérification.
