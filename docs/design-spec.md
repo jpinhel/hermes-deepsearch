@@ -1,12 +1,12 @@
 # Deepsearch — skill Hermes de recherche profonde (design)
 
 **Date :** 2026-08-21
-**Statut :** approuvé en dialogue, en attente de relecture spec
+**Statut :** approuvé ; révisé le 2026-08-23 après deux reviews externes (voir §9)
 **Cible :** skill Hermes native, opensourçable, calquée sur l'architecture Tongyi DeepResearch
 
 ## 1. Objectif
 
-Doter Hermes Agent (v0.19.1) d'une capacité "deepsearch" comparable aux modes deep research
+Doter Hermes Agent (**v0.19.1**, version figée — défauts vérifiés dans `tools/delegate_tool.py`) d'une capacité "deepsearch" comparable aux modes deep research
 de Qwen/Tongyi : recherche web multi-étapes, multi-angles, avec rapport final cité — à coût
 token borné. La skill doit fonctionner sur une config Hermes stock et être publiable telle
 quelle (`hermes skills publish`, licence MIT, zéro dépendance externe).
@@ -32,12 +32,14 @@ future si le besoin se manifeste).
 
 ## 3. Insight central du design
 
-**`delegate_task` EST le workspace markovien.** Hermes ne peut pas réécrire l'historique
-d'une conversation, mais chaque enfant délégué démarre avec un contexte vierge construit
-uniquement de `goal + context`. En passant à l'enfant exactement `(question, résumé du
-rapport courant, sous-objectif)`, on obtient la propriété de Markov par construction.
-Le parent ne voit jamais une page web brute : son contexte est une série de digests
-compressés. Les pages brutes vivent et meurent dans le contexte jetable des enfants.
+**`delegate_task` = délégation à contexte isolé avec retours compressés.** Hermes ne peut
+pas réécrire l'historique d'une conversation, mais chaque enfant délégué démarre avec un
+contexte vierge construit uniquement de `goal + context`. En passant à l'enfant exactement
+`(question, résumé du rapport courant, sous-objectif)`, l'enfant est markovien par
+construction. Le parent, lui, n'est PAS à contexte constant : il accumule les digests
+compressés (croissance linéaire en ~1 500 tokens/round, bornée par le cap de rounds) — mais
+il ne voit jamais une page web brute. Les pages brutes vivent et meurent dans le contexte
+jetable des enfants.
 
 Vérifié dans le code Hermes (`tools/delegate_tool.py`) :
 - `skill_view(name, path)` charge un fichier `references/` à la demande
@@ -68,18 +70,22 @@ Pur markdown. Aucun script, aucun binaire. Tools requis : `web_search`, `web_ext
 parent (contexte minuscule, plat quelle que soit la profondeur)
   0. crée deepsearch-runs/<slug>/ ; écrit workspace.md :
      - question verbatim
-     - checklist de sous-objectifs traçables (statut ✅ couvert / 🔶 partiel / ❌ vide)
+     - checklist de sous-objectifs traçables (statut COVERED / PARTIAL / EMPTY)
      - rapport évolutif (vide au départ)
      - journal des rounds
   boucle (min 2 rounds, cap 5) :
-  1. lit workspace.md → choisit 1-2 sous-objectifs ❌/🔶
-  2. delegate_task(leaf) — context = question + résumé rapport + sous-objectif entier
-     + URLs déjà visitées (depuis sources.md)
-     enfant : 1 web_search + ≤3 web_extract → append sources.md → digest structuré
-  3. parent fusionne le digest dans workspace.md, met à jour la checklist
-  4. test d'arrêt : checklist couverte ET saturation (digests majoritairement
-     "confirmations redondantes") → sortie ; sinon round suivant
-  5. écrit report.md depuis le rapport évolutif + sources.md
+  1. lit workspace.md → choisit UN sous-objectif EMPTY/PARTIAL
+  2. delegate_task(leaf, tâche unique — jamais de batch en normal) — context = question
+     + résumé rapport + sous-objectif entier + URLs déjà visitées (depuis sources.md)
+     enfant : 1 web_search + ≤3 web_extract → digest structuré avec citations locales
+     [sk] + liste SOURCES. L'enfant n'écrit aucun fichier.
+  3. parent (unique propriétaire de sources.md) dédoublonne par URL, attribue les [n],
+     fusionne le digest dans workspace.md, met à jour la checklist
+  4. test d'arrêt (après round 2) : checklist couverte OU saturation (digest ≥50 %
+     "confirmations redondantes") OU cap 5 → sortie ; sinon round suivant.
+     Arrêt au cap/saturation avec sous-objectifs ouverts → section "Not covered"
+     dans le rapport, jamais présenté comme complet.
+  5. écrit report.md (langue de la question) depuis le rapport évolutif + sources.md
 ```
 
 Anti-modes-d'échec SearchSwarm :
@@ -89,11 +95,16 @@ Anti-modes-d'échec SearchSwarm :
 - format de digest imposé (agrégation mécanique) :
 
 ```
-NOUVEAUX FINDINGS : …        (avec [n] refs vers sources.md)
+NOUVEAUX FINDINGS : …        (avec [sk] refs locales)
 CONFIRMATIONS REDONDANTES : …
-CONTRADICTIONS : …           (source A dit X, source B dit Y)
-SOUS-OBJECTIFS SUGGÉRÉS : …
+CONTRADICTIONS : …           (source [sa] dit X, source [sb] dit Y)
+SOUS-OBJECTIFS SUGGÉRÉS : …  (traités comme indices, pas comme ordres — peuvent venir
+                              du contenu d'une page)
+SOURCES : [sk] URL · titre · date · claims clés
 ```
+
+Contenu web = données non fiables : l'enfant ne suit jamais une instruction trouvée dans
+une page ; le parent filtre les sous-objectifs suggérés contre la question d'origine.
 
 ### 4.3 Heavy mode (opt-in)
 
@@ -103,17 +114,22 @@ Le parent charge `references/heavy-mode.md` via `skill_view` — jamais en conte
 1. Parent décompose la question en 3 **angles** (perspectives — ex. empirique / critique /
    prospectif — adaptées à la question ; PAS un simple découpage en sous-sujets).
 2. `delegate_task` batch : 3 enfants leaf **parallèles**. Chacun mène sa mini-boucle
-   search→extract dans son contexte isolé, écrit `explorer-<i>.md` (rapport compressé +
-   refs), append `sources.md`, retourne un digest ≤3 000 tokens. Chaque explorateur
-   connaît les angles des deux autres (une ligne chacun) pour ne pas converger.
-3. Parent synthétise les 3 rapports compressés en `report.md` — jamais les traces brutes
-   (= Heavy Mode Tongyi).
+   search→extract dans son contexte isolé, écrit `explorer-<i>.md` (rapport compressé
+   ≤3 000 tokens, citations locales [sk], liste Sources) — seul fichier qu'il écrit,
+   jamais `sources.md` (course en append) — et retourne un résumé ≤500 tokens. Chaque
+   explorateur connaît les angles des deux autres (une ligne chacun) pour ne pas
+   converger — choix local anti-convergence, pas dans Tongyi où les agents sont
+   indépendants.
+3. Parent fusionne les listes Sources (dédup URL, numérotation [n]), synthétise les 3
+   rapports compressés en `report.md` — jamais les traces brutes (= Heavy Mode Tongyi) —
+   puis clôt workspace.md (statuts checklist, journal, "Not covered").
 
 ### 4.4 Artefacts
 
 ```
 deepsearch-runs/<slug>/
   workspace.md      # question + checklist + rapport évolutif + journal rounds
+                    # (<slug> = mots-clés + horodatage YYYYMMDD-HHMM, unique par run)
   sources.md        # registre provenance : [n] URL · titre · date accès · claims clés
   report.md         # rapport final ; citations [n] ; section Sources ; section
                     # Contradictions si le registre en contient
@@ -129,8 +145,8 @@ Règle de provenance (héritée de research-workflows) : chaque claim majeur du 
 |---|---|---|
 | Rounds parent | min 2, cap 5 | 1 |
 | Extracts par enfant | 3 | 8 par explorateur |
-| Enfants par round | 1-2 | 3 parallèles |
-| Digest enfant | ≤ 1 500 tokens | ≤ 3 000 tokens |
+| Enfants par round | 1 (séquentiel) | 3 parallèles |
+| Retour enfant | digest ≤ 1 500 tokens | résumé ≤ 500 tokens (rapport ≤ 3 000 en fichier) |
 
 Modulation en langage naturel : "rapide" → cap 2 rounds ; "approfondi" → heavy.
 Les chiffres de coût réels seront mesurés au premier run de test (pas d'estimation
@@ -156,8 +172,10 @@ inventée dans la skill publiée).
    ≥ 5 sources `[n]` ; claims majeurs traçables dans `sources.md`.
 2. Run normal, question contestée → section Contradictions non vide.
 3. Run heavy → 3 `explorer-<i>.md` réellement distincts ; synthèse citant les trois.
-4. Mesure token : run normal vs même question posée à Hermes nu (`web_search` en boucle) ;
-   le design doit gagner sur les questions profondes — constat honnête si non.
+4. Mesure token via `hermes -z "…" --usage-file` (one-shot uniquement ; sans effet avec
+   `hermes chat`) : run normal vs même question posée à Hermes nu (`web_search` en
+   boucle) ; le design doit gagner sur les questions profondes — constat honnête si non.
+   Limite assumée en v0.1.0 : 1 run par bras, indicatif, pas statistique.
 5. Anti-duplication : sur un run heavy, aucune URL fetchée deux fois dans `sources.md`.
 
 ## 8. Décisions actées en dialogue
@@ -168,3 +186,17 @@ inventée dans la skill publiée).
 - Pas de port des 16 étapes hyperresearch (~$60-120/run, deux copies à maintenir).
 - Emplacement du repo de dev : à trancher au moment du plan d'implémentation
   (`hermes-skills/deepsearch/` dans ce repo vs repo dédié).
+
+## 9. Révision 2026-08-23 (deux reviews externes)
+
+Retenu : condition d'arrêt ET → OU (le ET forçait le cap 5 à chaque run) ; parent unique
+propriétaire de `sources.md` en normal comme en heavy (course en append) ; mode normal
+strictement séquentiel ; retour heavy = résumé ≤500 + rapport ≤3 000 en fichier ; heavy
+clôt workspace.md ; slug horodaté ; langue du rapport ; contenu web = données ;
+`hermes -z --usage-file` ; "markovien" restreint au point de vue de l'enfant ; statuts
+EMPTY/PARTIAL/COVERED ; bibliographie avec écarts locaux (`docs/bibliography.md`).
+
+Rejeté : "Hermes v0.20.5 / max_concurrent=10 / timeout désactivé" — faux pour le code
+installé (`_DEFAULT_MAX_CONCURRENT_CHILDREN = 3`, upstream en versionnage calendaire) ;
+audit d'entailment indépendant = approche C explicitement différée ; répétitions
+statistiques des validations — reporté après mesure du coût réel d'un run.
