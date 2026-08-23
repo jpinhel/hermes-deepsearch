@@ -130,3 +130,80 @@ qu'annonçait le critère de spec §7.4 ("le design doit gagner sur les question
 déterministes (génération de sous-objectifs, choix des sources, longueur des digests) —
 résultat indicatif d'un seul run, pas une mesure statistique. Un ré-run pourrait donner un
 nombre de rounds différent (3 au lieu de 4) ou un ratio de tokens différent.
+
+---
+
+# Validation — Task 7 : question contestée (critère spec §7.2)
+
+**Date du run :** 2026-08-23
+**Environnement :** Hermes Agent v0.19.1, skill installée en symlink (`~/.hermes/skills/research/deepsearch` → repo, branche `feat/skill-v0.1`, HEAD `1197672`, commit Task 6), backend web firecrawl, modèle `gpt-5.5` (provider `openai-codex`).
+**Question :** *is nuclear power cost-competitive with renewables in Europe as of 2026?*
+
+## Commande exécutée
+
+```bash
+cd /private/tmp/deepsearch-test
+hermes -z "/deepsearch is nuclear power cost-competitive with renewables in Europe as of 2026?" --usage-file usage-contested.json
+```
+
+La forme slash `/deepsearch` a déclenché la skill dès la première tentative en mode
+one-shot (pas eu besoin de la formulation de secours). Run produit :
+`deepsearch-runs/nuclear-cost-renewables-20260823-1939/` (`workspace.md`, `sources.md`,
+`report.md`), 4 rounds (SG1..SG4 : benchmarks coûts, compétitivité système, preuves
+projets/procurement européens récents, perspective 2026), 14 sources distinctes,
+22 citations `[n]` dans le corps (comptage manuel).
+
+## Critère 2 — section Contradictions non vide, désaccord sourcé des deux côtés
+
+```
+$ RUN=$(ls -dt /private/tmp/deepsearch-test/deepsearch-runs/*/ | head -1)
+$ sed -n '/## Contradictions/,/^## /p' "$RUN/report.md"
+
+## Contradictions and cautions
+
+- Fraunhofer’s Europe/Germany-facing nuclear range (€136–490/MWh) and Lazard’s U.S.-oriented
+  nuclear range ($172–258/MWh) are not directly comparable because geography, financing,
+  methodology and project assumptions differ; both nevertheless put new nuclear above
+  utility PV and onshore wind [1][2].
+- Fraunhofer’s German offshore wind range (€55–103/MWh) is lower than Lazard’s 2026
+  offshore range ($105–167/MWh), likely due to location, year and methodology differences
+  rather than a direct contradiction [1][2].
+- WindEurope/Hitachi finds a renewables-led European pathway cheapest even with
+  grids/storage/backup [5][7], while UNECE/Quantified Carbon stresses significant VRE
+  integration costs and firm-resource value [6]. This is a tension in emphasis, not a
+  direct contradiction: system value exists, but expensive firm capacity can also raise
+  total costs [6].
+- The Applied Energy study qualifies the broad conclusion by showing system-cost outcomes
+  can be close under some assumptions; it does not establish that current European new
+  nuclear is generally cheaper than renewables [14].
+```
+
+**Verdict : SUCCÈS.** Section non vide, 4 items. Le 3ᵉ item est le désaccord sourcé des
+deux côtés attendu par le critère (LCOE vs coûts système) : WindEurope/Hitachi [5][7]
+affirme qu'un mix renouvelables reste le moins cher *même* coûts système inclus, tandis
+qu'UNECE/Quantified Carbon [6] souligne des coûts d'intégration VRE significatifs et la
+valeur de la capacité pilotable — deux sources citées, deux positions, tension explicite.
+Les items 1 et 2 sont des mises en garde méthodologiques (unités €/$ non directement
+comparables) plutôt que des contradictions de fond ; le skill les a correctement
+catégorisés comme telles ("not a direct contradiction") plutôt que de forcer un désaccord.
+
+**Observation (non-bloquante) :** `SKILL.md:109` prescrit un heading `## Contradictions`
+exact ; le rapport produit utilise `## Contradictions and cautions` (et `workspace.md`
+utilise `### Contradictions / methodological cautions` en écho à `SKILL.md:85` qui prescrit
+`### Contradictions`). La commande de vérification du brief (`sed -n '/## Contradictions/,...'`)
+matche par sous-chaîne donc n'est pas affectée, mais la skill ne produit pas le heading
+littéral spécifié — à corriger si un futur consommateur du rapport fait un grep exact sur
+`## Contradictions`.
+
+## Mesure token (informative, hors critère de ce Task)
+
+| | |
+|---|---|
+| `total_tokens` | 685 131 |
+| `input_tokens` | 42 817 |
+| `output_tokens` | 12 554 |
+| `cache_read_tokens` | 629 760 |
+| `reasoning_tokens` | 271 |
+| `api_calls` | 22 |
+
+**Limite assumée :** 1 run, pas de mesure statistique (cf. limite déjà posée au Task 6).
