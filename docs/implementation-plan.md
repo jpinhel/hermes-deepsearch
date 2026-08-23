@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - Repo de dev : `~/Documents/workspace/perso/hermes-deepsearch` (nouveau, dédié, MIT).
-- **Contenu de la skill en anglais** (cible opensource) ; docs de pilotage en français restent dans homelab.
+- **Contenu de la skill en anglais** (cible opensource) ; docs de pilotage (`docs/`) en français.
 - Zéro dépendance : uniquement tools Hermes natifs. Aucun binaire, aucune API key supplémentaire.
 - Doit marcher sur config Hermes stock : `max_spawn_depth=1`, `max_concurrent_children=3`, enfants `role=leaf` uniquement.
 - Frontmatter Hermes exact : `name: deepsearch`, `version: 0.1.0`, `license: MIT`, `metadata.hermes.tags: [research, deep-research, web, delegation]`.
