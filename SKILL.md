@@ -1,6 +1,6 @@
 ---
 name: deepsearch
-description: "Use for any question needing multi-step web research: 'research X', 'deepsearch X', 'compare X and Y', state-of-the-art reviews, or whenever a single web_search would be superficial. Runs a Markovian delegation loop producing a cited report at bounded token cost. Heavy mode (3 parallel explorers) only on explicit request."
+description: "Use for any question needing multi-step web research: 'research X', 'deepsearch X', 'compare X and Y', state-of-the-art reviews, or whenever a single web_search would be superficial. Runs a Markovian delegation loop producing a cited report at bounded context growth. Heavy mode (3 parallel explorers) only on explicit request."
 version: 0.1.0
 author: Jeremy Pinhel
 license: MIT
@@ -106,7 +106,8 @@ question:
 - Title + 3-6 sentence executive summary.
 - Body organized by the checklist's sub-goals (merge small ones).
 - Every major claim carries its [n] citation.
-- `## Contradictions` section if any were recorded.
+- `## Contradictions` section if any were recorded — this exact heading, no
+  suffix.
 - `## Sources` section: copy of sources.md entries.
 
 Answer the user with the executive summary + the report path.
@@ -137,15 +138,22 @@ User can modulate: "quick" → cap 2 rounds; "heavy/exhaustive" → heavy mode.
 - Letting suggested sub-goals inflate the checklist past 8 → runaway scope.
 - Smoothing over contradictions in the final report → they are signal;
   keep the section.
+- Calling web_extract yourself to "just finish" a sub-goal → you break the
+  one invariant this skill exists for. Delegate the round instead, even for
+  a single page.
 
 ## Verification
 
 - `report.md` exists, ≥5 distinct [n] citations, every major claim traceable
   to a sources.md entry.
+- If a `## Contradictions` section is present, its heading matches exactly —
+  no suffix.
 - Checklist statuses in workspace.md are all COVERED (or the stop reason is
   logged in Round log).
 - No URL appears twice in sources.md.
 - If the run stopped at the cap, `## Not covered` lists the open sub-goals.
+- No Round log entry records work you did yourself; every round maps to one
+  delegate_task.
 
 ## Config notes
 

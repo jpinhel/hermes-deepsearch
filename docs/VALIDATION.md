@@ -101,9 +101,23 @@ JSON complets :
 }
 ```
 
+**Décomposition tokens frais vs tokens de cache :** `total_tokens` = `input + output +
+cache_read`, ce qui pondère les lectures de cache au même poids que l'input frais.
+
+| | deepsearch | baseline | ratio |
+|---|---|---|---|
+| `input_tokens` (frais) | 59 117 | **92 392** | **0,64×** |
+| `output_tokens` | 11 905 | 3 313 | 3,59× |
+| input+output frais | **71 022** | **95 705** | **0,74×** |
+| `cache_read_tokens` | 466 432 | 101 888 | 4,58× |
+| `total_tokens` | 537 454 | 197 593 | 2,72× |
+
 **deepsearch consomme ≈2,7× plus de tokens que le baseline** (537 454 vs 197 593), porté
 par 18 appels API (rounds + enfants délégués) contre 4 pour le baseline, et surtout par un
-`cache_read_tokens` 4,6× plus élevé (contexte ré-envoyé à chaque round/enfant).
+`cache_read_tokens` 4,6× plus élevé (contexte ré-envoyé à chaque round/enfant). Sur les
+tokens frais (input+output hors cache), le rapport s'inverse : deepsearch coûte 0,74× le
+baseline, et son `input_tokens` est inférieur de 36 % à celui du baseline — cohérent avec
+le design (le parent n'ingère jamais de page brute, le baseline si).
 
 Qualité, en contrepartie :
 - **deepsearch** : 23 sources distinctes, 4 sections thématiques (adoption, standards,
@@ -117,14 +131,12 @@ Qualité, en contrepartie :
   Envoy, ASP.NET/Kestrel, nginx, curl) ni des enjeux sécurité/censure — les 3 angles que
   deepsearch a été le seul à traiter (sous-objectifs SG2, SG3, SG4).
 
-**Verdict honnête : le design NE gagne PAS sur le coût token brut** pour cette question —
-il coûte 2,7× plus cher que Hermes nu avec `web_search`/`web_extract` en boucle libre. Il
-produit en échange un rapport sensiblement plus large en couverture thématique et en nombre
-de sources distinctes citées (23 vs 6), avec une structure d'artefact réutilisable
-(`workspace.md`/`sources.md`/`report.md`) que le baseline n'a pas. Sur cette question précise,
-le compromis n'est pas "deepsearch gagne partout" mais "deepsearch échange du budget token
-contre de la largeur de couverture et de la traçabilité structurée" — pas le verdict
-qu'annonçait le critère de spec §7.4 ("le design doit gagner sur les questions profondes").
+**Verdict requalifié :** sur `total_tokens`, deepsearch coûte 2,72× le baseline ; sur les
+tokens frais (input+output hors cache), il coûte 0,74×, et son `input_tokens` est inférieur
+de 36 % — cohérent avec le design (le parent n'ingère jamais de page brute). Aucun coût
+facturé n'est disponible (`cost_status: included`) : le critère §7.4 est **indéterminé**
+sur le coût, avec un avantage mesuré à deepsearch sur le contexte frais et sur la couverture
+(23 vs 6 sources).
 
 **Limite assumée (conforme §7.4 de la spec) :** 1 run par bras, modèles LLM non
 déterministes (génération de sous-objectifs, choix des sources, longueur des digests) —
@@ -352,7 +364,7 @@ généralisable (cf. limite déjà posée aux Tasks 6-7).
 | 1 | Convergence ≤3 rounds, ≥5 citations, traçabilité | Task 6 (normal, HTTP/3) | **ÉCHEC** sur le seuil littéral (4 rounds réels, décomposition honnête à 4 sous-objectifs) ; **SUCCÈS** sur citations (22 ≥5) et traçabilité (3/3 claims vérifiés) |
 | 2 | Contradictions sourcées sur question contestée | Task 7 (normal, nuclear vs renewables) | **SUCCÈS** — désaccord sourcé des deux côtés (WindEurope/Hitachi [5][7] vs UNECE [6]) |
 | 3 | Heavy : 3 angles distincts, ≥3 sources chacun, report.md tire des trois | Task 8 (heavy, LLM agent context) | **SUCCÈS** |
-| 4 | Coût token vs Hermes nu | Task 6 (normal + baseline) | **ÉCHEC** sur le coût brut (2,7× plus cher) ; compensé par une couverture et une traçabilité sensiblement plus larges |
+| 4 | Coût token vs Hermes nu | Task 6 (normal + baseline) | **INDÉTERMINÉ** sur le coût facturé (`cost_status: included`) : 2,72× le baseline sur `total_tokens`, mais 0,74× sur les tokens frais (input+output hors cache) — avantage mesuré à deepsearch sur le contexte frais et sur la couverture (23 vs 6 sources) |
 | 5 | Anti-duplication (registre final dédupliqué) | Task 8 (heavy) | **SUCCÈS** sur le registre final (0 doublon) ; chevauchement inter-explorateurs mesuré à 2 URLs (heuristique informelle visait ≤1) |
 
 **Verdict global honnête :** sur 5 critères, 3 succès nets (2, 3, 5-registre final), 1

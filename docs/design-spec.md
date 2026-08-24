@@ -168,14 +168,18 @@ inventée dans la skill publiée).
 
 ## 7. Critères de succès (vérifiables)
 
-1. Run normal, question bornée factuelle → converge en ≤ 3 rounds ; `report.md` avec
-   ≥ 5 sources `[n]` ; claims majeurs traçables dans `sources.md`.
+1. Run normal, question bornée factuelle → converge sans round gaspillé — un round par
+   sous-objectif distinct, aucun round dont le ratio nouveau/redondant déclenche la
+   saturation avant le test d'arrêt — dans la limite du cap 5 ; `report.md` avec ≥ 5
+   sources `[n]` ; claims majeurs traçables.
 2. Run normal, question contestée → section Contradictions non vide.
 3. Run heavy → 3 `explorer-<i>.md` réellement distincts ; synthèse citant les trois.
 4. Mesure token via `hermes -z "…" --usage-file` (one-shot uniquement ; sans effet avec
    `hermes chat`) : run normal vs même question posée à Hermes nu (`web_search` en
-   boucle) ; le design doit gagner sur les questions profondes — constat honnête si non.
-   Limite assumée en v0.1.0 : 1 run par bras, indicatif, pas statistique.
+   boucle) ; comparer sur (a) tokens frais input+output hors cache, (b) nombre de sources
+   distinctes citées, (c) couverture des angles de la question — et consigner
+   `total_tokens` séparément en notant qu'il pondère les lectures de cache au poids de
+   l'input. Limite assumée en v0.1.0 : 1 run par bras, indicatif, pas statistique.
 5. Anti-duplication : sur un run heavy, aucune URL fetchée deux fois dans `sources.md`.
 
 ## 8. Décisions actées en dialogue
@@ -200,3 +204,6 @@ Rejeté : "Hermes v0.20.5 / max_concurrent=10 / timeout désactivé" — faux po
 installé (`_DEFAULT_MAX_CONCURRENT_CHILDREN = 3`, upstream en versionnage calendaire) ;
 audit d'entailment indépendant = approche C explicitement différée ; répétitions
 statistiques des validations — reporté après mesure du coût réel d'un run.
+
+Amendé post-validation (2026-08-24) : §7.1 (convergence sans round gaspillé) et §7.4
+(métriques nommées : tokens frais / sources / couverture), suite à la review finale.

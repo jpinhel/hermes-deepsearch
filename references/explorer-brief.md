@@ -7,9 +7,11 @@ Parent-side instructions. Loaded ONCE at workspace bootstrap via
 
 Placeholder semantics:
 - `<question>`: the user's research question, verbatim.
-- `<run-dir>`: absolute path of `deepsearch-runs/<slug>/`.
+- `<run-dir>`: absolute path of `deepsearch-runs/<slug>/` (heavy mode only —
+  appears in the heavy-mode replacement block, not in the brief below).
 - `<visited-urls>`: newline list of every URL already in sources.md (or "none yet").
 - `<extract-cap>`: 3 in normal mode, 8 in heavy mode.
+- `<i>`: the explorer's index — 1, 2 or 3 (heavy mode only).
 - `<digest-cap>`: 1500 tokens in normal mode; in heavy mode the child writes a
   full report to a file and returns only a ≤500-token summary (see
   references/heavy-mode.md, which overrides the "Return ONLY this digest"

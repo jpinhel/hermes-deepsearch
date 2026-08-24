@@ -14,6 +14,10 @@ Angles are perspectives, NOT sub-topics. Pick 3 that fit the question, e.g.:
 
 Each angle must be able to fill a full compressed report on its own.
 
+In heavy mode the 3 angles REPLACE the sub-goal checklist: write them into
+workspace.md's Checklist as `ANGLE 1/2/3: <angle> (EMPTY)` at bootstrap, and
+status those three at close-out.
+
 ## 2. One delegate_task call, tasks = [3 leaf tasks]
 
 Each task's context = CHILD BRIEF (from `skill_view("deepsearch",
@@ -47,7 +51,9 @@ Read the three explorer-<i>.md files — never their conversation traces.
 
 ## 4. Budget guard
 
-One heavy pass ≈ 3 normal runs. Do not chain heavy passes: if the synthesis
+One heavy pass costs roughly the same as one normal run (measured once: 347k
+vs 537k total tokens — indicative, not statistical; see docs/VALIDATION.md).
+Do not chain heavy passes: if the synthesis
 leaves a sub-goal EMPTY, fill it with at most TWO normal-mode rounds (SKILL.md
 round procedure; the min-2-rounds rule does not apply here — the heavy pass
 already counts as evidence), not another heavy pass.

@@ -1,7 +1,8 @@
 # deepsearch — Hermes Agent skill
 
 Deep web research for [Hermes Agent](https://github.com/NousResearch/hermes-agent)
-at bounded token cost. Markovian delegation loop (after
+with bounded orchestrator context: the orchestrator never ingests a raw page.
+Markovian delegation loop (after
 [Tongyi DeepResearch](https://arxiv.org/abs/2510.24701)): the orchestrator
 never reads a raw web page — isolated subagents fetch and compress, the
 orchestrator merges structured digests into an evolving on-disk report.
@@ -9,7 +10,13 @@ orchestrator merges structured digests into an evolving on-disk report.
 ## Install
 
 ```bash
-git clone <repo-url> ~/.hermes/skills/research/deepsearch
+git clone https://github.com/<owner>/hermes-deepsearch ~/.hermes/skills/research/deepsearch
+```
+
+Until the repo is public, install from a local checkout:
+
+```bash
+ln -sfn /path/to/hermes-deepsearch ~/.hermes/skills/research/deepsearch
 ```
 
 No dependencies beyond a working Hermes web backend (`hermes config get web`).
