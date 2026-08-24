@@ -150,8 +150,10 @@ La forme slash `/deepsearch` a déclenché la skill dès la première tentative 
 one-shot (pas eu besoin de la formulation de secours). Run produit :
 `deepsearch-runs/nuclear-cost-renewables-20260823-1939/` (`workspace.md`, `sources.md`,
 `report.md`), 4 rounds (SG1..SG4 : benchmarks coûts, compétitivité système, preuves
-projets/procurement européens récents, perspective 2026), 14 sources distinctes,
-22 citations `[n]` dans le corps (comptage manuel).
+projets/procurement européens récents, perspective 2026), 14 sources au registre,
+11 citées dans le corps ([3], [4], [8] consultées sans données exploitables — cf.
+`workspace.md`), 11 citations `[n]` distinctes dans le corps (53 occurrences brutes,
+même méthode de comptage qu'au Task 6 : `grep -oE '\[[0-9]+\]' | sort -u | wc -l`).
 
 ## Critère 2 — section Contradictions non vide, désaccord sourcé des deux côtés
 
