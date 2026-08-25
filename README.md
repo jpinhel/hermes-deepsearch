@@ -1,11 +1,11 @@
 # deepsearch — Hermes Agent skill
 
-Deep web research for [Hermes Agent](https://github.com/NousResearch/hermes-agent)
-with bounded orchestrator context: the orchestrator never ingests a raw page.
-Markovian delegation loop (after
+Deep web research for [Hermes Agent](https://github.com/NousResearch/hermes-agent).
+A Markovian delegation loop (after
 [Tongyi DeepResearch](https://arxiv.org/abs/2510.24701)): the orchestrator
-never reads a raw web page — isolated subagents fetch and compress, the
-orchestrator merges structured digests into an evolving on-disk report.
+never reads a raw web page — isolated subagents fetch and compress, and the
+orchestrator merges their structured digests into an evolving on-disk report,
+so its context grows by compressed digests only.
 
 ## Install
 
@@ -33,6 +33,16 @@ hermes config set delegation.child_timeout_seconds 1200
 - `deepsearch heavy X` → 3 parallel explorers with distinct angles + synthesis.
 - "quick" caps at 2 rounds.
 
+Example:
+
+```
+$ hermes
+> deepsearch what changed in HTTP/3 and QUIC adoption between 2024 and 2026?
+...
+Deepsearch complete. 4 rounds, 23 sources.
+Full cited report: deepsearch-runs/http3-quic-adoption-20260823-1921/report.md
+```
+
 ## Design
 
 - `SKILL.md` — normal loop: checklist-driven sub-goals, structured digests
@@ -40,7 +50,11 @@ hermes config set delegation.child_timeout_seconds 1200
   (min 2 rounds, saturation signal, hard cap 5).
 - `references/explorer-brief.md` — the child contract.
 - `references/heavy-mode.md` — loaded only when heavy is requested.
-- `docs/design-spec.md` — full design rationale; `docs/bibliography.md` —
-  the papers behind each design choice.
+- `docs/design-spec.md` — full design rationale (French);
+  `docs/bibliography.md` — the papers behind each design choice.
+- `docs/VALIDATION.md` (French) — measured behaviour on three real runs,
+  including where the design missed its own targets: on fresh tokens
+  (input+output, cache excluded) a run costs 0.74× a skill-less baseline
+  while citing ~4× the sources; on cache-weighted totals it costs more.
 
 MIT.
