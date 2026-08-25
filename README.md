@@ -10,14 +10,9 @@ so its context grows by compressed digests only.
 ## Install
 
 ```bash
-git clone https://github.com/<owner>/hermes-deepsearch ~/.hermes/skills/research/deepsearch
+git clone https://github.com/jpinhel/hermes-deepsearch ~/.hermes/skills/research/deepsearch
 ```
 
-Until the repo is public, install from a local checkout:
-
-```bash
-ln -sfn /path/to/hermes-deepsearch ~/.hermes/skills/research/deepsearch
-```
 
 No dependencies beyond a working Hermes web backend (`hermes config get web`).
 Works on stock delegation config. Optional, for heavy mode:
