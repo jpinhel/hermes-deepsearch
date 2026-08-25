@@ -2,3 +2,5 @@ deepsearch-runs/
 .DS_Store
 .superpowers/
 docs/implementation-plan.md
+docs/design-spec.md
+docs/VALIDATION.md

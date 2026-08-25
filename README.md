@@ -43,18 +43,36 @@ Deepsearch complete. 4 rounds, 23 sources.
 Full cited report: deepsearch-runs/http3-quic-adoption-20260823-1921/report.md
 ```
 
-## Design
+## How it works
 
-- `SKILL.md` — normal loop: checklist-driven sub-goals, structured digests
-  (new / redundant / contradictions / suggestions), evidence-aware stop
-  (min 2 rounds, saturation signal, hard cap 5).
-- `references/explorer-brief.md` — the child contract.
-- `references/heavy-mode.md` — loaded only when heavy is requested.
-- `docs/design-spec.md` — full design rationale (French);
-  `docs/bibliography.md` — the papers behind each design choice.
-- `docs/VALIDATION.md` (French) — measured behaviour on three real runs,
-  including where the design missed its own targets: on fresh tokens
-  (input+output, cache excluded) a run costs 0.74× a skill-less baseline
-  while citing ~4× the sources; on cache-weighted totals it costs more.
+The orchestrator derives 3-6 verifiable sub-goals from the question, then
+loops: delegate ONE sub-goal per round to a fresh `delegate_task` child
+(isolated context), which searches, extracts up to 3 pages, and returns a
+structured digest (new findings / redundant confirmations / contradictions /
+suggested sub-goals, with local citations). The orchestrator — sole owner of
+`sources.md` — dedupes sources, renumbers citations, merges the digest into
+an evolving on-disk report, and stops on evidence saturation (min 2 rounds,
+hard cap 5). Contradictions between sources are kept and surfaced, never
+smoothed over. Heavy mode replaces the checklist with 3 angle-assigned
+parallel explorers whose compressed reports are synthesized by the parent.
+
+Files: `SKILL.md` (normal loop), `references/explorer-brief.md` (the child
+contract), `references/heavy-mode.md` (loaded only when heavy is requested),
+`docs/bibliography.md` (the papers behind each design choice, with local
+deviations stated).
+
+## Measured behaviour
+
+Validated on three real runs (bounded factual, contested, heavy) against
+Hermes v0.19.1 — single runs, indicative not statistical:
+
+- Contested questions produce a sourced `## Contradictions` section; heavy
+  produces 3 genuinely distinct angle reports merged into one registry with
+  zero duplicate URLs.
+- On fresh tokens (input+output, cache excluded) a run cost 0.74× a
+  skill-less `web_search` baseline while citing ~4× the sources; on
+  cache-weighted `total_tokens` it cost 2.7× — pick your metric knowingly.
+- A heavy pass measured ≈0.65× a normal run in total tokens, not the 3×
+  you might expect.
 
 MIT.
