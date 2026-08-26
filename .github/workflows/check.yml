@@ -1,0 +1,36 @@
+name: check
+on: [push, pull_request]
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Frontmatter, BOM, and contract checks
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          fail = []
+          # BOM check on all tracked markdown
+          for p in pathlib.Path('.').rglob('*.md'):
+              if '.git' in p.parts: continue
+              if p.read_bytes().startswith(b'\xef\xbb\xbf'):
+                  fail.append(f"BOM in {p}")
+          # Frontmatter sanity on SKILL.md
+          t = pathlib.Path('SKILL.md').read_text()
+          fm = t.split('---')[1]
+          for needle in ('name: deepsearch', 'license: MIT', 'requires_toolsets'):
+              if needle not in fm:
+                  fail.append(f"SKILL.md frontmatter missing: {needle}")
+          # Placeholder contract: every <placeholder> used in heavy-mode.md
+          # must be documented in explorer-brief.md
+          brief = pathlib.Path('references/explorer-brief.md').read_text()
+          heavy = pathlib.Path('references/heavy-mode.md').read_text()
+          documented = set(re.findall(r'`(<[a-z-]+>|<i>)`', brief))
+          used = set(re.findall(r'<[a-z-]+>|<i>', heavy)) - {'<angle>'}
+          undocumented = {u for u in used if u not in {d.strip('`') for d in documented} and f'`{u}`' not in brief}
+          for u in sorted(undocumented):
+              fail.append(f"heavy-mode.md uses undocumented placeholder {u}")
+          if fail:
+              print('\n'.join(fail)); sys.exit(1)
+          print("all checks passed")
+          PY

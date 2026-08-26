@@ -7,7 +7,7 @@ license: MIT
 metadata:
   hermes:
     tags: [research, deep-research, web, delegation]
-    related_skills: [research-workflows]
+    related_skills: [research-workflows, grounded-citations]
     requires_toolsets: [web]
 ---
 
@@ -158,6 +158,11 @@ User can modulate: "quick" → cap 2 rounds; "heavy/exhaustive" → heavy mode.
 ## Config notes
 
 Works on stock Hermes config (max_spawn_depth=1, max_concurrent_children=3).
-Before a heavy run, if `delegation.child_timeout_seconds` < 1200, tell the
-user once: `hermes config set delegation.child_timeout_seconds 1200`
-(recommended, not blocking).
+Validated on Hermes v0.19.1. Before a heavy run, if
+`delegation.child_timeout_seconds` is set to a value < 1200, tell the user
+once: `hermes config set delegation.child_timeout_seconds 1200` (recommended,
+not blocking). On Hermes ≥ 0.20 the child timeout is disabled by default —
+no action needed there.
+If the `grounded-citations` skill is installed, you may use its ledger for
+the url → [n] mapping instead of managing sources.md numbering by hand — the
+registry format and the parent-ownership rule stay the same.
