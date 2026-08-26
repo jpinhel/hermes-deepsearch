@@ -1,7 +1,7 @@
 ---
 name: deepsearch
 description: "Use for any question needing multi-step web research: 'research X', 'deepsearch X', 'compare X and Y', state-of-the-art reviews, or whenever a single web_search would be superficial. Runs a Markovian delegation loop producing a cited report at bounded context growth. Heavy mode (3 parallel explorers) only on explicit request."
-version: 0.1.0
+version: 0.1.1
 author: Jeremy Pinhel
 license: MIT
 metadata:
