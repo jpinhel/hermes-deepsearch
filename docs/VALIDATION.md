@@ -2,8 +2,12 @@
 
 Three real runs against Hermes Agent v0.19.1 (macOS, firecrawl web backend),
 August 2026. **Single runs per arm — indicative, not statistical.** Raw usage
-JSONs were captured with `hermes -z "…" --usage-file`; the full run artifacts
-of run 1 are published in [`examples/http3-quic-adoption/`](../examples/http3-quic-adoption/).
+JSONs were captured with `hermes -z "…" --usage-file` and are versioned in
+[`examples/usage/`](../examples/usage/); the full run artifacts of run 1 are
+published in [`examples/http3-quic-adoption/`](../examples/http3-quic-adoption/).
+**Caveat:** all three runs used one-shot `-z` sessions, where delegate_task is
+synchronous. The interactive path (background delegation, digest arriving as a
+later message) has NOT been validated yet.
 
 ## Run 1 — normal mode, bounded factual question
 
@@ -64,8 +68,9 @@ Question: *"state of the art of context management for LLM research agents in 20
   see each other's fetches — expected overlap, deduplicated by the parent).
 - Synthesis draws on all three explorers (spot-checked via the local→final
   citation mapping).
-- Total tokens: **347,133** — *less* than a normal run on this corpus, not
-  the ~3× a naive estimate would suggest.
+- Total tokens: **347,133**. For scale: the normal run of run 1 cost 537,454
+  — but on a different question, so this is NOT a controlled heavy-vs-normal
+  comparison; it only refutes the naive "heavy ≈ 3× normal" assumption.
 
 ## Spec criteria outcome
 
@@ -83,3 +88,7 @@ Question: *"state of the art of context management for LLM research agents in 20
 - One machine, one web backend, one Hermes version (0.19.1).
 - The baseline prompt asked the agent not to load any skill; compliance was
   observed, not enforced.
+- Heavy vs normal token numbers come from different questions — no controlled
+  mode comparison exists yet.
+- Only the one-shot (`-z`) execution path was exercised; interactive
+  background delegation is untested.

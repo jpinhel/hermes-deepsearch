@@ -50,9 +50,10 @@ the design missed its own targets:
 | distinct sources cited | 23 | 6 |
 
 Fresh-token cost is *lower* than a plain `web_search` loop while citing ~4×
-the sources; cache-weighted totals and call counts are higher. A heavy pass
-measured ≈0.65× a normal run in total tokens. Billed cost was not measurable
-(`cost_status: included`). Details and caveats in the validation doc.
+the sources; cache-weighted totals and call counts are higher. Billed cost
+was not measurable (`cost_status: included`). Raw usage JSONs are versioned
+in [`examples/usage/`](examples/usage/). Details and caveats in the
+validation doc.
 
 ## How it works
 
