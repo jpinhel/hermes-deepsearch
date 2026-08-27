@@ -25,6 +25,7 @@ import secrets
 import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import unicodedata
 import urllib.parse
@@ -1030,7 +1031,7 @@ def cmd_start_run(args: argparse.Namespace) -> dict:
                 _, run_token, _ = acquire_lease(conn, "run", timeout + LEASE_MARGIN_SECONDS)
             except WatchError as exc:
                 if exc.code == "lease_held":
-                    return {"status": "skipped_overlap"}
+                    return _skipped_overlap(conn)
                 raise
             lifecycle = "active"
 
@@ -1112,11 +1113,24 @@ def _start_run_body(conn, workdir, args, run_token, adopted, lifecycle, timeout)
     return result
 
 
-def _write_digest(conn: sqlite3.Connection, workdir: str, run_id: str, cycle_id: int, timestamp: str):
+def _write_digest(
+    conn: sqlite3.Connection,
+    workdir: str,
+    run_id: str,
+    cycle_id: int,
+    timestamp: str,
+    warning=None,
+):
     """Render runs/<run-id>/digest.md from this cycle's committed findings.
 
     Returns (absolute path, sha256 of the file bytes, body). The body is what
     the agent returns verbatim as its response in report mode.
+
+    A delivery warning is prepended to the body exactly once, even when the
+    cycle is otherwise quiet (spec section 5.3). The file is written through
+    the same atomic temp+rename writer as the rendered views: a short write
+    would otherwise leave a truncated digest whose stored digest_hash no
+    longer describes it, and the digest is immutable.
     """
     rows = conn.execute(
         "SELECT display_label, summary_line, citations FROM cycle_findings"
@@ -1131,24 +1145,24 @@ def _write_digest(conn: sqlite3.Connection, workdir: str, run_id: str, cycle_id:
         )
     else:
         body = "No reportable findings."
-    content = f"# Watch digest {run_id}\n\nGenerated {timestamp}\n\n{body}\n".encode("utf-8")
+    if warning:
+        body = f"{warning}\n\n{body}"
+    content = f"# Watch digest {run_id}\n\nGenerated {timestamp}\n\n{body}\n"
 
-    directory = os.path.join(workdir, "runs", run_id)
-    _makedirs_0700(directory)
-    path = os.path.join(directory, "digest.md")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, FILE_MODE)
-    try:
-        os.write(fd, content)
-    finally:
-        os.close(fd)
-    os.chmod(path, FILE_MODE)
-    return path, hashlib.sha256(content).hexdigest(), body
+    path = os.path.join(workdir, "runs", run_id, "digest.md")
+    _write_view(path, content)
+    return path, hashlib.sha256(content.encode("utf-8")).hexdigest(), body
 
 
 def cmd_finalize_run(args: argparse.Namespace) -> dict:
     workdir = _resolve_workdir(args.workdir)
     conn = open_db(workdir)
     try:
+        # Outside the write transaction on purpose: the preflight subprocesses
+        # the Hermes CLI, and holding SQLite's write lock across that wait
+        # would block every other command for the CLI's timeout.
+        verdict, warning = _preflight_for_finalize(conn, args.preflight)
+
         conn.execute("BEGIN IMMEDIATE")
         try:
             token_hash = _hash_token(args.run_token)
@@ -1175,9 +1189,11 @@ def cmd_finalize_run(args: argparse.Namespace) -> dict:
                         "UPDATE cycles SET run_status = 'failed', finished_at = ? WHERE id = ?",
                         (now, row[0]),
                     )
+                topic_id = None
                 result = {
                     "status": "failed",
                     "digest_path": None,
+                    "delivery": verdict,
                     "response_mode": "report",
                     "response_text": f"Watch run {run_id} failed before finalization; no digest was written.",
                 }
@@ -1185,7 +1201,12 @@ def cmd_finalize_run(args: argparse.Namespace) -> dict:
                 if row is None:
                     raise WatchError("this run has no cycle to finalize", code="no_cycle")
                 cycle_id, run_id, _, health, research_outcome = row
-                digest_path, digest_hash, body = _write_digest(conn, workdir, run_id, cycle_id, now)
+                topic_id = conn.execute(
+                    "SELECT topic_id FROM cycles WHERE id = ?", (cycle_id,)
+                ).fetchone()[0]
+                digest_path, digest_hash, body = _write_digest(
+                    conn, workdir, run_id, cycle_id, now, warning
+                )
                 conn.execute(
                     "UPDATE cycles SET run_status = 'finalized', finished_at = ?,"
                     " digest_path = ?, digest_hash = ? WHERE id = ?",
@@ -1193,19 +1214,38 @@ def cmd_finalize_run(args: argparse.Namespace) -> dict:
                 )
                 # [SILENT] is earned, not assumed: it needs a healthy quiet
                 # cycle AND a delivery preflight that came back ok (section 6).
-                silent = args.preflight == "ok" and health == "complete" and research_outcome == "quiet"
+                silent = verdict == "ok" and health == "complete" and research_outcome == "quiet"
                 result = {
                     "status": "finalized",
                     "digest_path": digest_path,
+                    "delivery": verdict,
                     "response_mode": "silent" if silent else "report",
                     "response_text": "" if silent else body,
                 }
+
+            # What `status` reports later: the verdict of the last preflight,
+            # never a fresh probe of its own.
+            set_setting(conn, "last_delivery_verdict", verdict)
+            if warning:
+                set_setting(conn, "last_delivery_warning", warning)
+            else:
+                conn.execute("DELETE FROM settings WHERE key = 'last_delivery_warning'")
 
             _clear_lease(conn, token_hash)
         except BaseException:
             conn.execute("ROLLBACK")
             raise
         conn.execute("COMMIT")
+
+        # An apply-cycle that could not finish rendering left `render: stale`;
+        # the nominal apply -> finalize flow heals it here, so the digest and
+        # the views a reader follows out of it describe the same revision.
+        # Derived files only, and best effort: the digest is already committed.
+        if topic_id is not None:
+            try:
+                ensure_views_fresh(conn, workdir, topic_id, cycle_id)
+            except (WatchError, OSError, sqlite3.Error):
+                pass
 
         # The run is terminal now, so this pass can both finish any lane left
         # mid-seal and reclaim the artifacts the cycle just retired. Best
@@ -3617,9 +3657,85 @@ def ensure_views_fresh(conn: sqlite3.Connection, workdir: str, topic_id: int, cy
 # ============================================================
 # Cron / preflight / status
 # ============================================================
+# The helper never creates and never removes a cron job. Creation needs the
+# tool-side `cronjob` semantics the agent owns; what the helper owns is the
+# INTENT and the reconciliation around it (spec section 8.1), so that a crash
+# between the agent's remote create and the helper's local write converges on
+# ADOPTING the existing job instead of creating a second one. Removal is the
+# mirror image: the helper names the one stored job id and never more.
 
 CRON_WATCHDOG_ENV_VAR = "HERMES_CRON_TIMEOUT"
 DEFAULT_CRON_WATCHDOG_SECONDS = 600
+
+# The `hermes` binary the read-only cron commands run. Tests point this at a
+# stub; production leaves it unset and the binary is resolved on PATH.
+HERMES_CLI_ENV_VAR = "WATCH_STATE_HERMES_CLI"
+DEFAULT_HERMES_CLI = "hermes"
+HERMES_CLI_TIMEOUT_SECONDS = 30
+# A job block is a few hundred bytes; anything past this is not output these
+# parsers were written for, and reading it all would be the only unbounded
+# read in the helper.
+MAX_CLI_OUTPUT_BYTES = 1024 * 1024
+
+# Exactly the identity + drift fields of the creation contract (spec 8.1).
+FINGERPRINT_FIELDS = ("name", "workdir", "prompt", "schedule", "deliver")
+# The CLI never prints the prompt, so drift can only ever be checked on the
+# fields it does print.
+FINGERPRINT_LISTED_FIELDS = ("name", "workdir", "schedule", "deliver")
+
+# Hermes job ids are 12 hex characters (cron/jobs.py: uuid4().hex[:12]), but
+# the pattern stays permissive about shape and strict about content: an id
+# read out of CLI output becomes an argv element of the next call.
+CRON_JOB_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+DELIVERY_WARNING_TEMPLATE = (
+    "Delivery warning: digest {run_id} generated {timestamp} may not have reached you."
+    " Inspect {digest_path}."
+)
+DELIVERY_WARNING_PRIOR = (
+    "Delivery warning: scheduled execution {execution_id} did not deliver successfully"
+    " and no local digest matches it, so an earlier report may not have reached you."
+)
+DELIVERY_WARNING_NO_RECORD = (
+    "Delivery warning: the previous scheduled execution did not deliver successfully"
+    " and no local digest matches it, so an earlier report may not have reached you."
+)
+DELIVERY_WARNING_UNKNOWN = (
+    "Delivery warning: delivery status is unknown. The Hermes cron CLI returned no"
+    " output this helper can read, so an earlier digest may not have reached you."
+)
+
+# CSI (ESC [ ... final byte) and OSC (ESC ] ... BEL or ST). hermes_cli.colors
+# only ever emits SGR, but a pager or a wrapper between the binary and this
+# helper can add cursor control, and the parsers have to survive all of it.
+_ANSI_PATTERN = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+# `  <job-id> [active]` opens a job block in `hermes cron list --all`.
+_CRON_JOB_HEADER = re.compile(r"^ {0,4}(\S+) +\[(active|paused|completed|disabled)\]\s*$")
+# `    Name:      deepsearch-watch-all`. Only contract fields are read; every
+# other key a later Hermes adds is skipped.
+_CRON_JOB_FIELD = re.compile(r"^ +([A-Za-z][A-Za-z ]{0,20}):\s*(.*)$")
+# `    <marker> Delivery failed: <error>` -- the marker is a coloured glyph.
+_CRON_DELIVERY_FAILED = re.compile(r"Delivery failed:\s*(.*)$")
+_CRON_FIELD_KEYS = {
+    "name": "name",
+    "schedule": "schedule",
+    "next run": "next_run",
+    "deliver": "deliver",
+    "skills": "skills",
+    "script": "script",
+    "workdir": "workdir",
+    "last run": "last_run",
+    "execution": "execution",
+}
+# `<exec-id>  completed  job=<job-id>  source=cron  <claimed-at>`
+_CRON_RUN_RECORD = re.compile(
+    r"^(\S+)\s+(claimed|running|completed|failed|unknown)\s+job=(\S+)\s+source=(\S+)\s+(.*)$"
+)
+# cron/executions.py marks an attempt terminal by moving it out of
+# claimed/running; only a terminal one describes a delivery that happened.
+TERMINAL_EXECUTION_STATUSES = ("completed", "failed", "unknown")
+LIVE_EXECUTION_STATUSES = ("claimed", "running")
 
 
 def check_cron_watchdog(timeout_s: int):
@@ -3647,36 +3763,654 @@ def check_cron_watchdog(timeout_s: int):
     )
 
 
-def cmd_status(args: argparse.Namespace) -> dict:
-    """Read-only view of what the workdir is holding.
+# ------------------------------------------------------------
+# Hermes CLI: the helper's only subprocess
+# ------------------------------------------------------------
 
-    Phase 1 fills this in across two tasks: the cleanup half is here, and it
-    only ever REPORTS what retention would reclaim -- performing it is
-    reserved for the token-bearing commands (spec section 4). Topics, lease,
-    cron registration, and the last outcome pair arrive with the cron task.
+def hermes_cli(args: list) -> tuple:
+    """Run a read-only Hermes cron command; return (exit_code, stdout).
 
-    Returning a view path obliges the command to hand back a CURRENT one, so
-    stale views regenerate here (spec section 2). That writes derived files
-    only: no canonical state changes, and no pending recovery or cleanup runs.
+    Never a shell, never an inherited stdin, always bounded by a timeout and
+    an output cap. A missing binary, a timeout, or any other launch failure
+    returns (None, "") so that every caller can treat "the CLI did not answer"
+    exactly like "the CLI answered something unreadable": as `unknown`. This
+    is the ONLY place watch mode shells out (spec section 9), and it never
+    interpolates fetched text into a command line.
+    """
+    binary = os.environ.get(HERMES_CLI_ENV_VAR) or DEFAULT_HERMES_CLI
+    try:
+        completed = subprocess.run(                      # noqa: S603 - argv list, shell=False
+            [binary, *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=HERMES_CLI_TIMEOUT_SECONDS,
+            shell=False,
+            check=False,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None, ""
+    return completed.returncode, completed.stdout[:MAX_CLI_OUTPUT_BYTES].decode("utf-8", "replace")
+
+
+def strip_ansi(text: str) -> str:
+    """Drop terminal escape sequences so the parsers read plain text."""
+    return _ANSI_PATTERN.sub("", text)
+
+
+def _split_last_run(value):
+    """`<timestamp>  ok` / `<timestamp>  error: <detail>` -> (timestamp, status)."""
+    if not value:
+        return None, None
+    parts = re.split(r"\s{2,}", value.strip(), maxsplit=1)
+    return parts[0], (parts[1].strip() if len(parts) > 1 else None)
+
+
+def _split_execution(value):
+    """`<status>  <execution-id>` -> (status, id)."""
+    parts = (value or "").split()
+    return (parts[0] if parts else None), (parts[1] if len(parts) > 1 else None)
+
+
+def parse_cron_list(text: str) -> list:
+    """Job blocks printed by `hermes cron list --all` (hermes_cli/cron.py's
+    cron_list). Everything this parser does not recognise -- the box header,
+    the gateway-not-running warning, fields a later version adds -- is skipped
+    rather than treated as an error, so version skew degrades to a missing
+    field and never to an exception.
+    """
+    jobs = []
+    current = None
+    for line in strip_ansi(text).splitlines():
+        header = _CRON_JOB_HEADER.match(line)
+        if header is not None:
+            current = {"id": header.group(1), "state": header.group(2)}
+            jobs.append(current)
+            continue
+        if current is None:
+            continue
+        failure = _CRON_DELIVERY_FAILED.search(line)
+        if failure is not None:
+            current["delivery_error"] = failure.group(1).strip()
+            continue
+        field = _CRON_JOB_FIELD.match(line)
+        if field is None:
+            continue
+        key = _CRON_FIELD_KEYS.get(field.group(1).strip().lower())
+        if key is not None:
+            current[key] = field.group(2).strip()
+
+    for job in jobs:
+        job["last_run_at"], job["last_status"] = _split_last_run(job.get("last_run"))
+        job["execution_status"], job["execution_id"] = _split_execution(job.get("execution"))
+    return jobs
+
+
+def parse_cron_runs(text: str) -> list:
+    """Execution records printed by `hermes cron runs <job-id>`, newest first
+    (cron/executions.py orders by claimed_at DESC). An indented line following
+    a record is that record's error text.
+    """
+    records = []
+    for line in strip_ansi(text).splitlines():
+        match = _CRON_RUN_RECORD.match(line)
+        if match is not None:
+            records.append(
+                {
+                    "id": match.group(1),
+                    "status": match.group(2),
+                    "job_id": match.group(3),
+                    "source": match.group(4),
+                    "claimed_at": match.group(5).strip(),
+                    "error": None,
+                }
+            )
+            continue
+        if records and line.startswith("    ") and line.strip():
+            records[-1]["error"] = line.strip()
+    return records
+
+
+# ------------------------------------------------------------
+# delivery-preflight (spec section 5.3)
+# ------------------------------------------------------------
+
+def _delivery_warning(conn: sqlite3.Connection, execution_id=None) -> str:
+    """The warning for a failed delivery, correlated against local records.
+
+    A digest path is attached only when a finalized cycle actually claims the
+    scheduler execution the CLI reported. Without that correlation the warning
+    stays generic: the helper does not guess which digest went missing.
+    """
+    if execution_id is None:
+        row = conn.execute(
+            "SELECT run_id, finished_at, digest_path FROM cycles"
+            " WHERE run_status = 'finalized' AND digest_path IS NOT NULL"
+            " ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT run_id, finished_at, digest_path FROM cycles"
+            " WHERE run_status = 'finalized' AND scheduler_execution_id = ?"
+            " ORDER BY id DESC LIMIT 1",
+            (execution_id,),
+        ).fetchone()
+    if row is None or not row[2]:
+        if execution_id is None:
+            return DELIVERY_WARNING_NO_RECORD
+        return DELIVERY_WARNING_PRIOR.format(execution_id=execution_id)
+    return DELIVERY_WARNING_TEMPLATE.format(run_id=row[0], timestamp=row[1], digest_path=row[2])
+
+
+def delivery_verdict(conn: sqlite3.Connection) -> dict:
+    """Read-only verdict on the PRIOR scheduled attempt's delivery.
+
+    Validated Hermes v0.19.1 has already marked the current execution
+    `running` by the time this runs, so its id is recorded and its status is
+    ignored; the job-level `Last run`, `last_error` and `Delivery failed:`
+    fields still describe the prior completed attempt until `mark_job_run`
+    fires after the agent responds (spec section 5.3).
+
+    Never raises: no stored job id, an unreachable binary, a non-zero exit, or
+    output these parsers cannot read all yield `unknown` plus a compatibility
+    warning. Neither `failed` nor `unknown` may collapse to [SILENT].
+    """
+    verdict = {
+        "delivery": "unknown",
+        "warning": DELIVERY_WARNING_UNKNOWN,
+        "job_id": None,
+        "current_execution_id": None,
+    }
+
+    job_id = get_setting(conn, "cron_job_id")
+    if not job_id:
+        return verdict
+    verdict["job_id"] = job_id
+
+    code, listed = hermes_cli(["cron", "list", "--all"])
+    if code != 0:
+        return verdict
+    matches = [job for job in parse_cron_list(listed) if job["id"] == job_id]
+    if len(matches) != 1:
+        return verdict
+    job = matches[0]
+
+    code, history = hermes_cli(["cron", "runs", job_id])
+    if code != 0:
+        return verdict
+    records = [record for record in parse_cron_runs(history) if record["job_id"] == job_id]
+    if not records:
+        return verdict
+
+    for record in records:
+        if record["status"] in LIVE_EXECUTION_STATUSES:
+            verdict["current_execution_id"] = record["id"]
+            break
+    terminal = next(
+        (record for record in records if record["status"] in TERMINAL_EXECUTION_STATUSES), None
+    )
+    if terminal is None:
+        return verdict
+
+    # A job can succeed and still fail delivery (cron/jobs.py tracks
+    # last_delivery_error separately), so the execution status alone is not
+    # the whole verdict.
+    failed = (
+        terminal["status"] != "completed"
+        or bool(job.get("delivery_error"))
+        or (job.get("last_status") or "").startswith("error")
+    )
+    if not failed:
+        verdict.update({"delivery": "ok", "warning": None})
+        return verdict
+
+    verdict.update({"delivery": "failed", "warning": _delivery_warning(conn, terminal["id"])})
+    return verdict
+
+
+def cmd_delivery_preflight(args: argparse.Namespace) -> dict:
+    workdir = _resolve_workdir(args.workdir)
+    conn = open_db(workdir)
+    try:
+        verdict = delivery_verdict(conn)
+    finally:
+        conn.close()
+    return {
+        "delivery": verdict["delivery"],
+        "warning": verdict["warning"],
+        "job_id": verdict["job_id"],
+        "current_execution_id": verdict["current_execution_id"],
+    }
+
+
+def _preflight_for_finalize(conn: sqlite3.Connection, override):
+    """(verdict, warning) for finalize-run and the overlap branch of start-run.
+
+    `--preflight` stays available so tests can pin a verdict without a CLI;
+    when it is absent the real read-only preflight runs. Either way the answer
+    is computed BEFORE the write transaction opens, because it can subprocess
+    the Hermes CLI and must not hold SQLite's write lock while it waits.
+    """
+    if override is None:
+        verdict = delivery_verdict(conn)
+        return verdict["delivery"], verdict["warning"]
+    if override == "ok":
+        return "ok", None
+    if override == "unknown":
+        return "unknown", DELIVERY_WARNING_UNKNOWN
+    return "failed", _delivery_warning(conn)
+
+
+def _skipped_overlap(conn: sqlite3.Connection) -> dict:
+    """An overlapping pass writes nothing at all, and still may not go
+    [SILENT] on an unverified delivery (spec sections 5.3 and 6). The warning
+    is rendered from the prior run's immutable metadata; no run, cycle, or
+    digest is created for it.
+    """
+    verdict = delivery_verdict(conn)
+    silent = verdict["delivery"] == "ok"
+    return {
+        "status": "skipped_overlap",
+        "delivery": verdict["delivery"],
+        "response_mode": "silent" if silent else "report",
+        "response_text": "" if silent else (verdict["warning"] or DELIVERY_WARNING_UNKNOWN),
+    }
+
+
+# ------------------------------------------------------------
+# Cron registration state machine (spec section 8.1)
+# ------------------------------------------------------------
+
+def _validate_fingerprint(raw) -> dict:
+    """The desired job's identity + drift fields, exactly as the creation
+    contract lists them. Extra or missing keys are refused rather than
+    ignored: the fingerprint is what a later reconciliation matches on.
+    """
+    try:
+        fingerprint = json.loads(raw)
+    except (TypeError, ValueError):
+        raise WatchError("--fingerprint-json is not valid JSON", code="invalid_fingerprint")
+    if not isinstance(fingerprint, dict) or set(fingerprint) != set(FINGERPRINT_FIELDS):
+        raise WatchError(
+            "fingerprint must carry exactly: " + ", ".join(FINGERPRINT_FIELDS),
+            code="invalid_fingerprint",
+        )
+    for field in FINGERPRINT_FIELDS:
+        if not isinstance(fingerprint[field], str) or not fingerprint[field].strip():
+            raise WatchError(
+                f"fingerprint field {field} must be a non-empty string",
+                code="invalid_fingerprint",
+            )
+    if not os.path.isabs(fingerprint["workdir"]):
+        raise WatchError(
+            "fingerprint workdir must be an absolute path", code="invalid_fingerprint"
+        )
+    return {field: fingerprint[field] for field in FINGERPRINT_FIELDS}
+
+
+def _stored_fingerprint(conn: sqlite3.Connection):
+    raw = get_setting(conn, "cron_fingerprint")
+    if not raw:
+        return None
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _same_workdir(left, right) -> bool:
+    """Identity comparison on the absolute workdir, textual on purpose: the
+    job may name a directory this host cannot resolve.
+    """
+    if not left or not right:
+        return False
+    return os.path.normpath(left).rstrip("/") == os.path.normpath(right).rstrip("/")
+
+
+def _identity_matches(job: dict, fingerprint: dict) -> bool:
+    return job.get("name") == fingerprint["name"] and _same_workdir(
+        job.get("workdir"), fingerprint["workdir"]
+    )
+
+
+def _fingerprint_drift(job: dict, fingerprint: dict) -> list:
+    """Fields where the listed job no longer matches the desired fingerprint.
+    Reported, never silently corrected: editing the job belongs to the agent.
+    """
+    drift = []
+    for field in FINGERPRINT_LISTED_FIELDS:
+        listed = job.get(field)
+        if listed is None:
+            continue
+        same = _same_workdir(listed, fingerprint[field]) if field == "workdir" else (
+            listed == fingerprint[field]
+        )
+        if not same:
+            drift.append(field)
+    return drift
+
+
+def _list_cron_jobs() -> list:
+    """`hermes cron list --all`, or a refusal that leaves the intent intact.
+
+    A reconciliation that cannot see the remote side must not guess. The
+    persisted intent survives, so `cron --action=begin` can resume it after
+    the lease expires.
+    """
+    code, text = hermes_cli(["cron", "list", "--all"])
+    if code != 0:
+        raise WatchError(
+            "hermes cron list --all did not answer; the registration intent stays"
+            " persisted and cron --action=begin can resume it",
+            code="cron_cli_unavailable",
+        )
+    return _parse_cron_jobs_or_refuse(text)
+
+
+def _parse_cron_jobs_or_refuse(text: str) -> list:
+    jobs = parse_cron_list(text)
+    for job in jobs:
+        if not CRON_JOB_ID_PATTERN.match(job["id"]):
+            raise WatchError(
+                f"cron listing contains an unusable job id: {job['id']!r}",
+                code="cron_cli_unavailable",
+            )
+    return jobs
+
+
+def _persist_registration(conn: sqlite3.Connection, token: str, job_id: str) -> None:
+    """Commit the adopted/created job id under a re-checked token: a
+    reconciliation spends a subprocess call outside any transaction, and a
+    takeover during it must not slip through behind the write.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        require_run_token(conn, token)
+        set_setting(conn, "cron_job_id", job_id)
+        set_setting(conn, "cron_registration", "registered")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+
+
+def _persist_intent(conn: sqlite3.Connection, token: str, intent: str, fingerprint) -> None:
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        require_run_token(conn, token)
+        set_setting(conn, "cron_registration", intent)
+        if fingerprint is not None:
+            set_setting(conn, "cron_fingerprint", json.dumps(fingerprint, sort_keys=True))
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+
+
+def _reconcile_creating(conn: sqlite3.Connection, token: str, fingerprint: dict) -> dict:
+    """Step 2-4 of the registration contract: list, match identity, adopt.
+
+    More than one identity match fails visibly rather than picking one. No
+    match hands the creation back to the agent and leaves the intent at
+    `creating`, which is exactly the state a retry re-enters.
+    """
+    matches = [job for job in _list_cron_jobs() if _identity_matches(job, fingerprint)]
+    if len(matches) > 1:
+        raise WatchError(
+            f"{len(matches)} cron jobs share the identity ({fingerprint['name']},"
+            f" {fingerprint['workdir']}); resolve the duplicates before registering",
+            code="duplicate_cron",
+        )
+    if not matches:
+        return {"status": "creating", "action_required": "create", "fingerprint": fingerprint}
+
+    job = matches[0]
+    _persist_registration(conn, token, job["id"])
+    return {
+        "status": "registered",
+        "cron_job_id": job["id"],
+        "adopted": True,
+        "drift": _fingerprint_drift(job, fingerprint),
+    }
+
+
+def _authorize(conn: sqlite3.Connection, token: str) -> None:
+    """Prove the token before a read-only command shells out on its behalf."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        require_run_token(conn, token)
+    finally:
+        conn.execute("ROLLBACK")
+
+
+def _cron_commit(args: argparse.Namespace) -> dict:
+    workdir = _resolve_workdir(args.workdir)
+    token = _require_run_token_arg(args)
+    conn = open_db(workdir)
+    try:
+        registration = get_setting(conn, "cron_registration", "none")
+        if args.job_id is not None and (args.intent is not None or args.fingerprint_json):
+            raise WatchError(
+                "--job-id commits a job the agent already created; it does not take"
+                " an intent or a fingerprint",
+                code="conflicting_arguments",
+            )
+
+        if args.job_id is not None:
+            if not CRON_JOB_ID_PATTERN.match(args.job_id):
+                raise WatchError(f"unusable job id: {args.job_id!r}", code="invalid_job_id")
+            if registration != "creating":
+                raise WatchError(
+                    "there is no creating intent to commit a job id against",
+                    code="no_intent",
+                )
+            # The crash point the retry path exists for: the agent's remote
+            # create has happened, this write has not (spec 8.1 point 4).
+            _fault("cron_after_create")
+            _persist_registration(conn, token, args.job_id)
+            return {"status": "registered", "cron_job_id": args.job_id, "adopted": False}
+
+        if args.intent is not None:
+            if registration in ("registered", "removing"):
+                raise WatchError(
+                    f"cron registration is already {registration}; clear it first",
+                    code="already_registered",
+                )
+            fingerprint = _validate_fingerprint(args.fingerprint_json)
+            _persist_intent(conn, token, args.intent, fingerprint)
+        else:
+            # The retry shape: no job id, no fingerprint, just "reconcile the
+            # intent you already hold" -- so a crashed create is adopted.
+            fingerprint = _stored_fingerprint(conn)
+            if registration != "creating" or fingerprint is None:
+                raise WatchError(
+                    "there is no creating intent to reconcile; pass --intent creating"
+                    " --fingerprint-json <json>",
+                    code="no_intent",
+                )
+            _authorize(conn, token)
+
+        return _reconcile_creating(conn, token, fingerprint)
+    finally:
+        conn.close()
+
+
+def _cron_begin(args: argparse.Namespace) -> dict:
+    """Crash recovery only: resume a persisted intent whose lease is gone.
+
+    It verifies the intent and its fingerprint and then takes a fenced
+    MAINTENANCE lease. It cannot bootstrap arbitrary cron changes -- with no
+    persisted intent there is nothing for it to resume (spec section 8.1).
     """
     workdir = _resolve_workdir(args.workdir)
     conn = open_db(workdir)
     try:
-        topics = []
-        for topic_id, slug in conn.execute(
-            "SELECT id, slug FROM topics WHERE lifecycle IN ('pending', 'active') ORDER BY id"
-        ).fetchall():
-            views = ensure_views_fresh(conn, workdir, topic_id)
-            topics.append(
-                {
-                    "id": topic_id,
-                    "slug": slug,
-                    "revision": views["revision"],
-                    "dossier": views["dossier"],
-                    "views": views["render"],
-                }
+        intent = get_setting(conn, "cron_registration", "none")
+        if intent not in ("creating", "removing") or _stored_fingerprint(conn) is None:
+            raise WatchError(
+                "cron --action=begin resumes a persisted registration intent;"
+                " there is none to resume",
+                code="no_intent",
             )
-        return {"topics": topics, "pending_cleanup": pending_cleanup(conn, workdir)}
+        timeout = child_timeout_seconds(conn)
+        _, token, epoch = acquire_lease(conn, "maintenance", timeout + LEASE_MARGIN_SECONDS)
+        return {"intent": intent, "run_token": token, "epoch": epoch}
+    finally:
+        conn.close()
+
+
+def _cron_clear(args: argparse.Namespace) -> dict:
+    """The inverse intent: mark `removing`, reconcile by the STORED id, and
+    name that one job for the agent to remove. The helper issues no removal of
+    its own, so touching an unrelated job is impossible by construction.
+    """
+    workdir = _resolve_workdir(args.workdir)
+    token = _require_run_token_arg(args)
+    conn = open_db(workdir)
+    try:
+        registration = get_setting(conn, "cron_registration", "none")
+
+        if args.cleared:
+            if registration not in ("removing", "none"):
+                raise WatchError(
+                    f"cron registration is {registration}, not removing", code="not_removing"
+                )
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                require_run_token(conn, token)
+                set_setting(conn, "cron_registration", "none")
+                conn.execute(
+                    "DELETE FROM settings WHERE key IN ('cron_job_id', 'cron_fingerprint')"
+                )
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            conn.execute("COMMIT")
+            return {"status": "none"}
+
+        job_id = get_setting(conn, "cron_job_id")
+        if registration not in ("registered", "removing") or not job_id:
+            raise WatchError("there is no registered cron job to clear", code="not_registered")
+
+        _persist_intent(conn, token, "removing", None)
+        fingerprint = _stored_fingerprint(conn)
+        listed = [job for job in _list_cron_jobs() if job["id"] == job_id]
+        if listed and fingerprint is not None and not _identity_matches(listed[0], fingerprint):
+            # Same id, different job: something else owns it now, so the
+            # helper refuses to point the agent at it.
+            raise WatchError(
+                f"cron job {job_id} no longer matches the stored fingerprint;"
+                " remove it by hand or re-register",
+                code="cron_identity_mismatch",
+            )
+        return {
+            "status": "removing",
+            "action_required": "remove" if listed else "none",
+            "job_id": job_id,
+        }
+    finally:
+        conn.close()
+
+
+def cmd_cron(args: argparse.Namespace) -> dict:
+    if args.action == "begin":
+        return _cron_begin(args)
+    if args.action == "commit":
+        return _cron_commit(args)
+    return _cron_clear(args)
+
+
+# ------------------------------------------------------------
+# status
+# ------------------------------------------------------------
+
+def _status_topics(conn: sqlite3.Connection, workdir: str) -> list:
+    topics = []
+    for topic_id, slug, lifecycle, question, revision in conn.execute(
+        "SELECT id, slug, lifecycle, question, summary_revision FROM topics"
+        " WHERE lifecycle IN ('pending', 'active', 'deleting') ORDER BY id"
+    ).fetchall():
+        views = ensure_views_fresh(conn, workdir, topic_id)
+        active, total = conn.execute(
+            "SELECT COALESCE(SUM(status = 'active'), 0), COUNT(*) FROM facts WHERE topic_id = ?",
+            (topic_id,),
+        ).fetchone()
+        topics.append(
+            {
+                "id": topic_id,
+                "slug": slug,
+                "lifecycle": lifecycle,
+                "question": question,
+                "summary_revision": revision,
+                "facts": {"active": active, "total": total},
+                "revision": views["revision"],
+                "dossier": views["dossier"],
+                "views": views["render"],
+            }
+        )
+    return topics
+
+
+def _status_lease(conn: sqlite3.Connection):
+    lease = _read_lease(conn)
+    if lease is None:
+        return None
+    return {
+        "kind": lease["kind"],
+        "epoch": lease["epoch"],
+        "run_id": lease["run_id"],
+        "heartbeat_at": lease["heartbeat_at"],
+        "expires_at": lease["expires_at"],
+        "deadline_at": lease["deadline_at"],
+        "expired": _lease_is_expired(lease, now_iso()),
+    }
+
+
+def _status_last_cycle(conn: sqlite3.Connection):
+    row = conn.execute(
+        "SELECT id, run_id, scheduler_execution_id, run_status, health, research_outcome,"
+        " digest_path FROM cycles ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    if row is None:
+        return None
+    keys = (
+        "id", "run_id", "scheduler_execution_id", "run_status", "health",
+        "research_outcome", "digest_path",
+    )
+    return dict(zip(keys, row))
+
+
+def cmd_status(args: argparse.Namespace) -> dict:
+    """Read-only view of what the workdir is holding.
+
+    Read-only is literal: it takes no lease, runs no recovery, reclaims no
+    bytes, and -- unlike delivery-preflight -- never shells out. The delivery
+    line is the verdict the LAST finalize-run stored, not a fresh probe, so
+    `status` cannot block on a cron CLI that is not answering.
+
+    Returning a view path obliges the command to hand back a CURRENT one, so
+    stale views regenerate here (spec section 2). That writes derived files
+    only; no canonical state changes.
+    """
+    workdir = _resolve_workdir(args.workdir)
+    conn = open_db(workdir)
+    try:
+        fingerprint = _stored_fingerprint(conn)
+        return {
+            "topics": _status_topics(conn, workdir),
+            "lease": _status_lease(conn),
+            "cron": {
+                "registration": get_setting(conn, "cron_registration", "none"),
+                "job_id": get_setting(conn, "cron_job_id"),
+                "fingerprint": fingerprint,
+            },
+            "last_cycle": _status_last_cycle(conn),
+            "delivery": {
+                "verdict": get_setting(conn, "last_delivery_verdict", "unknown"),
+                "warning": get_setting(conn, "last_delivery_warning"),
+            },
+            "pending_cleanup": pending_cleanup(conn, workdir),
+        }
     finally:
         conn.close()
 
@@ -3712,9 +4446,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_finalize_run.add_argument("--workdir", default=DEFAULT_WORKDIR)
     p_finalize_run.add_argument("--run-token", required=True)
     p_finalize_run.add_argument("--failed", action="store_true")
-    # Task 6 replaces this flag's caller with the real delivery-preflight
-    # command; the conservative default keeps [SILENT] out of reach until then.
-    p_finalize_run.add_argument("--preflight", choices=("ok", "failed", "unknown"), default="unknown")
+    # Absent, finalize-run runs the real delivery-preflight itself; the flag
+    # stays so tests can pin a verdict without a Hermes CLI.
+    p_finalize_run.add_argument("--preflight", choices=("ok", "failed", "unknown"), default=None)
 
     p_topic = subparsers.add_parser("topic")
     p_topic.add_argument("--workdir", default=DEFAULT_WORKDIR)
@@ -3752,8 +4486,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_status = subparsers.add_parser("status")
     p_status.add_argument("--workdir", default=DEFAULT_WORKDIR)
 
-    # Later tasks add subparsers here: cron and delivery-preflight. Unknown
-    # commands stay a usage error.
+    p_cron = subparsers.add_parser("cron")
+    p_cron.add_argument("--workdir", default=DEFAULT_WORKDIR)
+    p_cron.add_argument("--action", required=True, choices=("begin", "commit", "clear"))
+    p_cron.add_argument("--run-token", default=None)
+    p_cron.add_argument("--intent", default=None, choices=("creating",))
+    p_cron.add_argument("--fingerprint-json", default=None)
+    p_cron.add_argument("--job-id", default=None)
+    p_cron.add_argument("--cleared", action="store_true")
+
+    p_preflight = subparsers.add_parser("delivery-preflight")
+    p_preflight.add_argument("--workdir", default=DEFAULT_WORKDIR)
 
     return parser
 
@@ -3767,6 +4510,8 @@ _COMMANDS = {
     "ingest-extracts": cmd_ingest_extracts,
     "candidate-context": cmd_candidate_context,
     "apply-cycle": cmd_apply_cycle,
+    "cron": cmd_cron,
+    "delivery-preflight": cmd_delivery_preflight,
     "status": cmd_status,
 }
 

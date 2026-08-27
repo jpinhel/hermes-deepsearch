@@ -1004,7 +1004,18 @@ class TestHousekeeping(LaneCase):
         self.register_files([b"alpha bytes"])
         self.seal(fault="seal_after_db_sealing")       # lane stuck in 'sealing'
 
-        with mock.patch.object(watch_state.os, "rename", _deny):
+        # Only the lane's sealing move is denied. finalize-run's own digest
+        # write renames a temp file into runs/ (Task 6 made it atomic), and
+        # that is core work, not housekeeping: it is allowed to succeed so
+        # this test still exercises exactly what it names.
+        real_rename = watch_state.os.rename
+
+        def deny_lane_rename(src, dst, *args, **kwargs):
+            if os.sep + "cycles" + os.sep in str(dst):
+                raise PermissionError(13, "Permission denied")
+            return real_rename(src, dst, *args, **kwargs)
+
+        with mock.patch.object(watch_state.os, "rename", deny_lane_rename):
             code, out = run_cli(
                 "finalize-run", "--workdir", self.wd, "--run-token", self.run_token
             )

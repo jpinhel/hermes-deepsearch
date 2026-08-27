@@ -326,7 +326,13 @@ class TestLease(unittest.TestCase):
 
             code, overlap = start_run(wd, "2026-08-27T10:01:00Z", "0", "--scheduler-execution-id", "e2")
             self.assertEqual(code, 0)
-            self.assertEqual(overlap, {"status": "skipped_overlap"})
+            self.assertEqual(overlap["status"], "skipped_overlap")
+            # No cron job is registered, so delivery cannot be verified, and
+            # an unverified delivery may not collapse to [SILENT] even on an
+            # overlap (spec sections 5.3 and 6).
+            self.assertEqual(overlap["delivery"], "unknown")
+            self.assertEqual(overlap["response_mode"], "report")
+            self.assertTrue(overlap["response_text"].startswith("Delivery warning:"))
             # No mutation: same epoch, same single cycle, same lease token.
             self.assertEqual(setting(wd, "fencing_epoch"), "1")
             self.assertEqual(db_query(wd, "SELECT COUNT(*) FROM cycles")[0][0], 1)
@@ -716,7 +722,9 @@ class TestStartRun(unittest.TestCase):
             add_findings(wd, out["cycle_id"], [("Regulator", "Deadline moved to August 2027.")], "new_fact")
 
             with env(WATCH_STATE_NOW="2026-08-27T10:12:00Z"):
-                code, final = run_cli("finalize-run", "--workdir", wd, "--run-token", out["run_token"])
+                code, final = run_cli(
+                    "finalize-run", "--workdir", wd, "--run-token", out["run_token"], "--preflight", "ok"
+                )
             self.assertEqual(code, 0, msg=final)
             self.assertEqual(final["response_text"], "- [Regulator] Deadline moved to August 2027.")
             content = read_text(final["digest_path"])
@@ -734,7 +742,9 @@ class TestStartRun(unittest.TestCase):
             add_topic(wd)
             code, out = start_run(wd, "2026-08-27T10:00:00Z", "0", "--scheduler-execution-id", "e1")
             with env(WATCH_STATE_NOW="2026-08-27T10:12:00Z"):
-                code, final = run_cli("finalize-run", "--workdir", wd, "--run-token", out["run_token"])
+                code, final = run_cli(
+                    "finalize-run", "--workdir", wd, "--run-token", out["run_token"], "--preflight", "ok"
+                )
             self.assertEqual((code, final["status"]), (0, "finalized"), msg=final)
             self.assertEqual(final["response_text"], "No reportable findings.")
 
