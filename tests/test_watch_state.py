@@ -82,18 +82,43 @@ def add_facts(wd, topic_id, count, text="a durable observation about the topic")
         conn.close()
 
 
-def add_findings(wd, cycle_id, pairs):
+def add_findings(wd, cycle_id, pairs, belief_effect="new_fact"):
     """Insert (display_label, summary_line) rows the way apply-cycle will."""
     conn = watch_state.open_db(wd)
     try:
         for label, line in pairs:
             conn.execute(
                 "INSERT INTO cycle_findings (cycle_id, source_event, belief_effect, display_label, summary_line)"
-                " VALUES (?, 'new_source', 'new_fact', ?, ?)",
-                (cycle_id, label, line),
+                " VALUES (?, 'new_source', ?, ?, ?)",
+                (cycle_id, belief_effect, label, line),
             )
     finally:
         conn.close()
+
+
+def begin_bootstrap(wd, topic_id, now):
+    """Stand in for Task 3's `topic --action=begin`: take the lease and create
+    the pending topic's cycle + discovery lane through the shared helper.
+    """
+    conn = watch_state.open_db(wd)
+    try:
+        with env(WATCH_STATE_NOW=now):
+            run_id, token, epoch = watch_state.acquire_lease(conn, "run", 1200)
+            conn.execute("BEGIN IMMEDIATE")
+            cycle_id, lane_id, lane_token = watch_state.create_cycle(conn, topic_id, run_id, token, None)
+            conn.execute("COMMIT")
+    finally:
+        conn.close()
+    incoming = os.path.join(wd, "topics", "pending-topic", "cycles", str(cycle_id), "incoming", lane_id)
+    os.makedirs(incoming, mode=0o700)
+    return {
+        "run_id": run_id,
+        "token": token,
+        "epoch": epoch,
+        "cycle_id": cycle_id,
+        "lane_id": lane_id,
+        "lane_token": lane_token,
+    }
 
 
 def set_cycle_outcome(wd, cycle_id, health, research_outcome):
@@ -534,6 +559,20 @@ class TestStartRun(unittest.TestCase):
             code, out = start_run(wd, "2026-08-27T10:00:00Z", "0", "--scheduler-execution-id", "e1")
             self.assertEqual(len(out["brief"]["summary"]), 1200)
 
+    def test_token_estimate_counts_utf8_bytes(self):
+        # "e" with an acute accent is two UTF-8 bytes, so the budget is spent
+        # twice as fast as a codepoint count would suggest.
+        self.assertEqual(watch_state.estimate_tokens("abc"), 1)
+        self.assertEqual(watch_state.estimate_tokens("é" * 3), 2)
+        with tempfile.TemporaryDirectory() as d:
+            wd = init_workdir(d)
+            add_topic(wd, summary="é" * 1000)
+            code, out = start_run(wd, "2026-08-27T10:00:00Z", "0", "--scheduler-execution-id", "e1")
+            self.assertEqual((code, out["status"]), (0, "started"), msg=out)
+            summary = out["brief"]["summary"]
+            # 1,200 bytes of budget, two bytes per character, cut cleanly.
+            self.assertEqual(summary, "é" * 600)
+
     def test_no_topic_refusal_leaves_no_lease(self):
         with tempfile.TemporaryDirectory() as d:
             wd = init_workdir(d)
@@ -559,37 +598,77 @@ class TestStartRun(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             wd = init_workdir(d)
             topic_id = add_topic(wd, slug="pending-topic", lifecycle="pending")
-            conn = watch_state.open_db(wd)
-            try:
-                with env(WATCH_STATE_NOW="2026-08-27T10:00:00Z"):
-                    run_id, token, epoch = watch_state.acquire_lease(conn, "run", 1200)
-            finally:
-                conn.close()
+            bootstrap = begin_bootstrap(wd, topic_id, "2026-08-27T10:00:00Z")
 
-            code, out = start_run(wd, "2026-08-27T10:01:00Z", "0", "--adopt-token", token)
+            # t0 + 1100s: the bootstrap lease is still inside its 1200s window.
+            code, out = start_run(wd, "2026-08-27T10:18:20Z", "0", "--adopt-token", bootstrap["token"])
             self.assertEqual((code, out["status"]), (0, "started"), msg=out)
-            self.assertEqual(out["run_token"], token)
-            self.assertEqual(out["run_id"], run_id)
-            self.assertEqual(out["epoch"], epoch)
+            self.assertEqual(out["run_token"], bootstrap["token"])
+            self.assertEqual(out["run_id"], bootstrap["run_id"])
+            self.assertEqual(out["epoch"], bootstrap["epoch"])
             self.assertEqual(out["topic"]["id"], topic_id)
-            # Adoption never bumps the epoch and never replaces the lease.
-            self.assertEqual(setting(wd, "fencing_epoch"), str(epoch))
-            self.assertEqual(lease_row(wd)[3], hashlib.sha256(token.encode()).hexdigest())
+
+            # Adoption never bumps the epoch and never replaces the lease...
+            self.assertEqual(setting(wd, "fencing_epoch"), str(bootstrap["epoch"]))
+            self.assertEqual(lease_row(wd)[3], hashlib.sha256(bootstrap["token"].encode()).hexdigest())
+            # ...but start-run does restore its window, capped at the deadline.
+            self.assertEqual(lease_row(wd)[5], "2026-08-27T10:38:20Z")
+            self.assertEqual(lease_row(wd)[6], "2026-08-27T11:00:00Z")
+
+            # The bootstrap cycle and lane are reused, not duplicated.
+            self.assertEqual(out["cycle_id"], bootstrap["cycle_id"])
+            self.assertEqual(out["lane"]["lane_id"], bootstrap["lane_id"])
+            self.assertEqual(db_query(wd, "SELECT COUNT(*) FROM cycles")[0][0], 1)
+            self.assertEqual(db_query(wd, "SELECT COUNT(*) FROM cycle_lanes")[0][0], 1)
+            self.assertEqual(
+                out["lane"]["incoming_dir"],
+                os.path.join(
+                    wd, "topics", "pending-topic", "cycles", str(bootstrap["cycle_id"]),
+                    "incoming", bootstrap["lane_id"],
+                ),
+            )
+
+            # The lane token is rotated: the one topic --action=begin handed out
+            # no longer opens the lane, the freshly returned one does.
+            stored = db_query(
+                wd, "SELECT token_hash FROM cycle_lanes WHERE lane_id = ?", (bootstrap["lane_id"],)
+            )[0][0]
+            self.assertNotEqual(out["lane"]["lane_token"], bootstrap["lane_token"])
+            self.assertNotEqual(stored, hashlib.sha256(bootstrap["lane_token"].encode()).hexdigest())
+            self.assertEqual(stored, hashlib.sha256(out["lane"]["lane_token"].encode()).hexdigest())
 
     def test_adopt_token_rejects_a_foreign_token(self):
+        with tempfile.TemporaryDirectory() as d:
+            wd = init_workdir(d)
+            topic_id = add_topic(wd, slug="pending-topic", lifecycle="pending")
+            bootstrap = begin_bootstrap(wd, topic_id, "2026-08-27T10:00:00Z")
+            code, out = start_run(wd, "2026-08-27T10:01:00Z", "0", "--adopt-token", "a" * 32)
+            self.assertEqual(code, 1)
+            self.assertEqual(out["code"], "stale_token")
+            self.assertEqual(db_query(wd, "SELECT COUNT(*) FROM cycles")[0][0], 1)
+            # The bootstrap lane token survives a refused adoption.
+            self.assertEqual(
+                db_query(wd, "SELECT token_hash FROM cycle_lanes WHERE lane_id = ?", (bootstrap["lane_id"],))[0][0],
+                hashlib.sha256(bootstrap["lane_token"].encode()).hexdigest(),
+            )
+
+    def test_adopt_without_a_bootstrap_cycle_is_refused(self):
         with tempfile.TemporaryDirectory() as d:
             wd = init_workdir(d)
             add_topic(wd, slug="pending-topic", lifecycle="pending")
             conn = watch_state.open_db(wd)
             try:
                 with env(WATCH_STATE_NOW="2026-08-27T10:00:00Z"):
-                    watch_state.acquire_lease(conn, "run", 1200)
+                    _, token, _ = watch_state.acquire_lease(conn, "run", 1200)
             finally:
                 conn.close()
-            code, out = start_run(wd, "2026-08-27T10:01:00Z", "0", "--adopt-token", "a" * 32)
+            code, out = start_run(wd, "2026-08-27T10:01:00Z", "0", "--adopt-token", token)
             self.assertEqual(code, 1)
-            self.assertEqual(out["code"], "stale_token")
+            self.assertEqual(out["code"], "no_cycle")
             self.assertEqual(db_query(wd, "SELECT COUNT(*) FROM cycles")[0][0], 0)
+            # A refused adoption keeps the bootstrap lease; only topic abort
+            # and finalize-run --failed give it back.
+            self.assertIsNotNone(lease_row(wd))
 
     def test_finalize_writes_digest_from_findings(self):
         with tempfile.TemporaryDirectory() as d:
@@ -625,6 +704,29 @@ class TestStartRun(unittest.TestCase):
             expected_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
             self.assertEqual(cycle, ("finalized", "2026-08-27T10:12:00Z", final["digest_path"], expected_hash))
             self.assertIsNone(lease_row(wd))
+
+    def test_digest_lists_only_reportable_findings(self):
+        with tempfile.TemporaryDirectory() as d:
+            wd = init_workdir(d)
+            add_topic(wd)
+            code, out = start_run(wd, "2026-08-27T10:00:00Z", "0", "--scheduler-execution-id", "e1")
+            self.assertEqual((code, out["status"]), (0, "started"), msg=out)
+            add_findings(wd, out["cycle_id"], [("Vendor blog", "Restates a fact already held.")], "confirmation")
+            add_findings(wd, out["cycle_id"], [("Press release", "Unrelated marketing copy.")], "irrelevant")
+            add_findings(wd, out["cycle_id"], [("Regulator", "Deadline moved to August 2027.")], "new_fact")
+
+            with env(WATCH_STATE_NOW="2026-08-27T10:12:00Z"):
+                code, final = run_cli("finalize-run", "--workdir", wd, "--run-token", out["run_token"])
+            self.assertEqual(code, 0, msg=final)
+            self.assertEqual(final["response_text"], "- [Regulator] Deadline moved to August 2027.")
+            content = read_text(final["digest_path"])
+            self.assertNotIn("Vendor blog", content)
+            self.assertNotIn("Press release", content)
+            # The unreportable rows stay auditable in the database.
+            self.assertEqual(
+                db_query(wd, "SELECT COUNT(*) FROM cycle_findings WHERE cycle_id = ?", (out["cycle_id"],))[0][0],
+                3,
+            )
 
     def test_finalize_with_no_findings_says_so(self):
         with tempfile.TemporaryDirectory() as d:

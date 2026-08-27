@@ -67,6 +67,14 @@ DISCOVERY_EXTRACT_CAP = 3
 # Topic slugs become path components under the workdir root (spec section 9).
 SLUG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
+# Belief effects that reach the digest (spec section 6: a reportable belief
+# effect is what makes a cycle 'findings'). Confirmations, irrelevant evidence,
+# and inconclusive candidates stay auditable in cycle_findings but are not
+# reported. Phase 1 only ever commits 'new_fact' of these; the rest arrive with
+# Phase 2's evidence lifecycle.
+REPORTABLE_BELIEF_EFFECTS = ("new_fact", "conflict", "correction", "supersession")
+REPORTABLE_EFFECTS_SQL = ", ".join(f"'{effect}'" for effect in REPORTABLE_BELIEF_EFFECTS)
+
 # Kept short in tests via an explicit override; production callers use this
 # default when probing real local-disk locking semantics.
 LOCK_PROBE_BUSY_TIMEOUT_MS = 2000
@@ -119,19 +127,24 @@ def _fault(name: str) -> None:
 
 
 def estimate_tokens(text: str) -> int:
-    """Conservative helper-side token estimate: ceil(UTF-8 characters / 3).
+    """Conservative helper-side token estimate: ceil(UTF-8 bytes / 3).
 
     The helper has no model tokenizer, so every budget in spec section 10 is
-    enforced with this single estimate.
+    enforced with this single estimate. Counting bytes rather than codepoints
+    keeps it conservative for non-ASCII text.
     """
-    return (len(text) + 2) // 3
+    return (len(text.encode("utf-8")) + 2) // 3
 
 
 def _truncate_tokens(text: str, max_tokens: int) -> str:
-    """Cut text down to at most max_tokens under estimate_tokens()."""
+    """Cut text down to at most max_tokens under estimate_tokens().
+
+    The budget is counted in UTF-8 bytes, so the cut can land mid-character;
+    decoding with errors='ignore' drops that trailing partial sequence.
+    """
     if estimate_tokens(text) <= max_tokens:
         return text
-    return text[: max_tokens * 3]
+    return text.encode("utf-8")[: max_tokens * 3].decode("utf-8", "ignore")
 
 
 # ============================================================
@@ -812,6 +825,78 @@ def _select_topic(conn: sqlite3.Connection, lifecycle: str):
     ).fetchone()
 
 
+def create_cycle(conn, topic_id: int, run_id: str, run_token: str, scheduler_execution_id):
+    """Create a cycle and its open discovery lane, inside the caller's transaction.
+
+    Always records `run_token_hash` so `finalize-run` can still resolve its own
+    run after the lease row has been cleared -- every cycle creator must go
+    through here, including Task 3's `topic --action=begin`.
+
+    Returns (cycle_id, lane_id, lane_token). The clear lane token is returned
+    once; only its sha256 is stored.
+    """
+    now = now_iso()
+    cycle_id = conn.execute(
+        "INSERT INTO cycles (topic_id, run_id, scheduler_execution_id,"
+        " lease_epoch, run_token_hash, run_status, started_at)"
+        " VALUES (?, ?, ?, ?, ?, 'running', ?)",
+        (
+            topic_id,
+            run_id,
+            scheduler_execution_id,
+            int(get_setting(conn, "fencing_epoch", "0")),
+            _hash_token(run_token),
+            now,
+        ),
+    ).lastrowid
+
+    lane_id = secrets.token_hex(8)
+    lane_token = _new_token()
+    conn.execute(
+        "INSERT INTO cycle_lanes (lane_id, cycle_id, kind, token_hash) VALUES (?, ?, 'discovery', ?)",
+        (lane_id, cycle_id, _hash_token(lane_token)),
+    )
+    return cycle_id, lane_id, lane_token
+
+
+def _adopt_cycle(conn: sqlite3.Connection, topic_id: int):
+    """Reuse the pending topic's bootstrap cycle instead of starting a new one.
+
+    `topic --action=begin` already created the cycle, the lane, and the incoming
+    directory; adopting means picking them back up, not duplicating them. The
+    lane token is rotated so only this run can write to the lane -- the token
+    handed out at `topic --action=begin` stops working.
+
+    Returns (cycle_id, lane_id, fresh lane_token).
+    """
+    cycle = conn.execute(
+        "SELECT id FROM cycles WHERE topic_id = ? AND run_status = 'running' ORDER BY id DESC LIMIT 1",
+        (topic_id,),
+    ).fetchone()
+    if cycle is None:
+        raise WatchError("the pending topic has no running cycle to adopt", code="no_cycle")
+    cycle_id = cycle[0]
+
+    lane = conn.execute(
+        "SELECT lane_id FROM cycle_lanes"
+        " WHERE cycle_id = ? AND kind = 'discovery' AND seal_state = 'open' ORDER BY rowid LIMIT 1",
+        (cycle_id,),
+    ).fetchone()
+    if lane is None:
+        raise WatchError(
+            f"bootstrap cycle {cycle_id} has no open discovery lane to adopt",
+            code="no_cycle",
+        )
+
+    lane_id = lane[0]
+    lane_token = _new_token()
+    conn.execute(
+        "UPDATE cycle_lanes SET token_hash = ? WHERE lane_id = ?",
+        (_hash_token(lane_token), lane_id),
+    )
+    return cycle_id, lane_id, lane_token
+
+
 def _build_brief(conn: sqlite3.Connection, topic_id: int, question: str, summary: str, lane: dict) -> dict:
     """Bounded discovery brief: 400-token Summary, at most 30 active facts and
     3,000 fact tokens, truncated at a fact boundary (spec section 10).
@@ -904,6 +989,11 @@ def cmd_start_run(args: argparse.Namespace) -> dict:
             run_id, epoch = lease["run_id"], lease["epoch"]
             if args.child_timeout is not None:
                 set_setting(conn, "child_timeout_seconds", timeout)
+            if adopted:
+                # An adopted bootstrap lease was taken by topic --action=begin
+                # some time earlier; start-run restores its window (spec 5.1).
+                # The non-adopted branch just took a fresh one.
+                renew_lease(conn, run_token)
 
             resume_pending(conn)
 
@@ -914,24 +1004,17 @@ def cmd_start_run(args: argparse.Namespace) -> dict:
             if not SLUG_PATTERN.match(slug):
                 raise WatchError(f"topic slug is not a safe path component: {slug!r}", code="invalid_slug")
 
-            now = now_iso()
-            cycle_id = conn.execute(
-                "INSERT INTO cycles (topic_id, run_id, scheduler_execution_id,"
-                " lease_epoch, run_token_hash, run_status, started_at)"
-                " VALUES (?, ?, ?, ?, ?, 'running', ?)",
-                (topic_id, run_id, args.scheduler_execution_id, epoch, _hash_token(run_token), now),
-            ).lastrowid
-
-            lane_id = secrets.token_hex(8)
-            lane_token = _new_token()
-            conn.execute(
-                "INSERT INTO cycle_lanes (lane_id, cycle_id, kind, token_hash) VALUES (?, ?, 'discovery', ?)",
-                (lane_id, cycle_id, _hash_token(lane_token)),
-            )
+            if adopted:
+                cycle_id, lane_id, lane_token = _adopt_cycle(conn, topic_id)
+            else:
+                cycle_id, lane_id, lane_token = create_cycle(
+                    conn, topic_id, run_id, run_token, args.scheduler_execution_id
+                )
             incoming_dir = os.path.join(
                 workdir, "topics", slug, "cycles", str(cycle_id), "incoming", lane_id
             )
-            _makedirs_0700(incoming_dir)
+            if not adopted:
+                _makedirs_0700(incoming_dir)
         except BaseException:
             conn.execute("ROLLBACK")
             if not adopted:
@@ -961,7 +1044,8 @@ def _write_digest(conn: sqlite3.Connection, workdir: str, run_id: str, cycle_id:
     the agent returns verbatim as its response in report mode.
     """
     rows = conn.execute(
-        "SELECT display_label, summary_line FROM cycle_findings WHERE cycle_id = ? ORDER BY id",
+        "SELECT display_label, summary_line FROM cycle_findings"
+        f" WHERE cycle_id = ? AND belief_effect IN ({REPORTABLE_EFFECTS_SQL}) ORDER BY id",
         (cycle_id,),
     ).fetchall()
     if rows:
