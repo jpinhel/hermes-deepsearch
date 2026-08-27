@@ -1190,12 +1190,18 @@ def cmd_finalize_run(args: argparse.Namespace) -> dict:
                         (now, row[0]),
                     )
                 topic_id = None
+                failure_text = (
+                    f"Watch run {run_id} failed before finalization; no digest was written."
+                )
+                # A failed run writes no digest, but the PRIOR run's delivery
+                # is a separate fact and still has to be said: spec section 6
+                # puts any delivery-preflight warning in the response.
                 result = {
                     "status": "failed",
                     "digest_path": None,
                     "delivery": verdict,
                     "response_mode": "report",
-                    "response_text": f"Watch run {run_id} failed before finalization; no digest was written.",
+                    "response_text": f"{warning}\n\n{failure_text}" if warning else failure_text,
                 }
             else:
                 if row is None:
@@ -3770,8 +3776,14 @@ def check_cron_watchdog(timeout_s: int):
 def hermes_cli(args: list) -> tuple:
     """Run a read-only Hermes cron command; return (exit_code, stdout).
 
-    Never a shell, never an inherited stdin, always bounded by a timeout and
-    an output cap. A missing binary, a timeout, or any other launch failure
+    Never a shell, never an inherited stdin, bounded by a timeout. The
+    MAX_CLI_OUTPUT_BYTES slice caps what is HANDED TO THE PARSERS, not what
+    the child may produce: capture_output buffers the whole of stdout first,
+    so the timeout is the only real bound on a runaway child. That is the
+    right trade here -- the alternative is streaming the pipe by hand for a
+    command whose output is a few hundred bytes per job.
+
+    A missing binary, a timeout, or any other launch failure
     returns (None, "") so that every caller can treat "the CLI did not answer"
     exactly like "the CLI answered something unreadable": as `unknown`. This
     is the ONLY place watch mode shells out (spec section 9), and it never

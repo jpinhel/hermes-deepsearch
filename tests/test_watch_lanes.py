@@ -37,12 +37,19 @@ FAR_FUTURE = "2031-01-01T00:00:00Z"
 # Fixtures
 # ------------------------------------------------------------------
 
-def begin_topic(tmp, slug="topic-one"):
-    """init + topic --action=begin: a pending topic with one open lane."""
+def begin_topic(tmp, slug="topic-one", now=None):
+    """init + topic --action=begin: a pending topic with one open lane.
+
+    `now` pins the clock for the begin call, which is what fixes the lease
+    window every follow-up command has to sit inside. Callers that leave it
+    None take the real clock and must pin their follow-ups into the past.
+    """
     wd = init_workdir(tmp)
-    code, out = run_cli(
-        "topic", "--workdir", wd, "--action", "begin", "--question", "What changed?", "--slug", slug
-    )
+    with env(WATCH_STATE_NOW=now):
+        code, out = run_cli(
+            "topic", "--workdir", wd, "--action", "begin", "--question", "What changed?",
+            "--slug", slug,
+        )
     assert code == 0, out
     return wd, out
 

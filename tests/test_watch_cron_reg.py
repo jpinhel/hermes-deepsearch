@@ -65,17 +65,23 @@ ANSI_GARBAGE = (
     "\033[2K\033[1Ghermes: `cron runs` moved to `hermes cron history --json`\n"
 )
 
-# Pinned into the past on purpose: the lease is taken against the real clock
-# by whichever command opens the sequence, so a pinned "now" that precedes it
-# can never look expired, whatever time of day the suite runs at.
-T0 = "2020-01-01T00:00:00Z"
-T1 = "2020-01-01T00:05:00Z"
-T2 = "2020-01-01T00:10:00Z"
-# Every command below pins its clock into the past, where the real-clock
-# lease taken by `topic --action=begin` can never look expired. EXPIRED is
-# the one exception: it sits past any real lease window, which is what
-# `cron --action=begin` needs to resume a crashed registration.
-EXPIRED = "2031-01-01T00:00:00Z"
+# Every sequence below pins its clock, opening instant included, so nothing
+# here reads the wall clock and the suite behaves identically at any hour.
+# T0 is that instant; every other time is an offset from it.
+T0 = "2026-08-27T10:00:00Z"
+
+
+def at(seconds):
+    """T0 plus `seconds`, as the helper's ISO-8601 UTC string."""
+    return watch_state._add_seconds(T0, seconds)
+
+
+# A lease taken at T0 runs for the child timeout (600) plus the 600 second
+# margin, under an immutable 3600 second deadline.
+T1 = at(300)             # inside the lease opened at T0
+T2 = at(600)             # still inside it
+T3 = at(900)             # inside a lease opened at T2
+EXPIRED = at(7200)       # past both that window and its deadline
 
 
 # ------------------------------------------------------------------
@@ -183,7 +189,7 @@ def finalized_cycle(tmp, execution_id, now=T1, outcome=("complete", "quiet")):
 class TestCronRegistration(unittest.TestCase):
     def test_intent_is_persisted_before_the_cli_is_ever_called(self):
         with tempfile.TemporaryDirectory() as tmp:
-            wd, begun = begin_topic(tmp)
+            wd, begun = begin_topic(tmp, now=T0)
             with hermes(tmp, [inline("cron list", EMPTY_LISTING)], WATCH_STATE_NOW=T1) as log:
                 code, out = commit_intent(wd, begun["run_token"])
             self.assertEqual(code, 0, msg=out)
@@ -202,7 +208,7 @@ class TestCronRegistration(unittest.TestCase):
         the helper died before writing its id, and the retry lists first.
         """
         with tempfile.TemporaryDirectory() as tmp:
-            wd, begun = begin_topic(tmp)
+            wd, begun = begin_topic(tmp, now=T0)
             token = begun["run_token"]
 
             with hermes(tmp, [inline("cron list", EMPTY_LISTING)], WATCH_STATE_NOW=T1):
@@ -232,7 +238,7 @@ class TestCronRegistration(unittest.TestCase):
 
     def test_adoption_reports_fingerprint_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
-            wd, begun = begin_topic(tmp)
+            wd, begun = begin_topic(tmp, now=T0)
             drifted = dict(FINGERPRINT, schedule="every 12 hours", deliver="slack")
             with hermes(tmp, [listing()], WATCH_STATE_NOW=T1):
                 code, out = commit_intent(wd, begun["run_token"], drifted)
@@ -242,7 +248,7 @@ class TestCronRegistration(unittest.TestCase):
 
     def test_two_identity_matches_refuse_rather_than_guess(self):
         with tempfile.TemporaryDirectory() as tmp:
-            wd, begun = begin_topic(tmp)
+            wd, begun = begin_topic(tmp, now=T0)
             duplicated = read_text(fixture("cron_list_ok.txt")).replace(
                 "morning-briefing", "deepsearch-watch-all"
             ).replace("/srv/briefing", FINGERPRINT["workdir"])
@@ -256,7 +262,7 @@ class TestCronRegistration(unittest.TestCase):
 
     def test_commit_with_job_id_requires_a_persisted_intent(self):
         with tempfile.TemporaryDirectory() as tmp:
-            wd, begun = begin_topic(tmp)
+            wd, begun = begin_topic(tmp, now=T0)
             with env(WATCH_STATE_NOW=T1):
                 code, out = cron_cli(
                     wd, "commit", "--run-token", begun["run_token"], "--job-id", JOB_ID
@@ -267,7 +273,7 @@ class TestCronRegistration(unittest.TestCase):
 
     def test_commit_requires_the_run_token(self):
         with tempfile.TemporaryDirectory() as tmp:
-            wd, _ = begin_topic(tmp)
+            wd, _ = begin_topic(tmp, now=T0)
             with hermes(tmp, [listing()], WATCH_STATE_NOW=T1) as log:
                 code, out = commit_intent(wd, "0" * 32)
             self.assertEqual(code, 1)
@@ -285,7 +291,7 @@ class TestCronRegistration(unittest.TestCase):
         for label, bad in cases:
             with self.subTest(label):
                 with tempfile.TemporaryDirectory() as tmp:
-                    wd, begun = begin_topic(tmp)
+                    wd, begun = begin_topic(tmp, now=T0)
                     with hermes(tmp, [listing()], WATCH_STATE_NOW=T1) as log:
                         code, out = commit_intent(wd, begun["run_token"], bad)
                     self.assertEqual(code, 1)
@@ -305,7 +311,7 @@ class TestCronRegistration(unittest.TestCase):
 
     def test_begin_refuses_while_the_original_lease_is_alive(self):
         with tempfile.TemporaryDirectory() as tmp:
-            wd, begun = begin_topic(tmp)
+            wd, begun = begin_topic(tmp, now=T0)
             with hermes(tmp, [inline("cron list", EMPTY_LISTING)], WATCH_STATE_NOW=T1):
                 commit_intent(wd, begun["run_token"])
             with env(WATCH_STATE_NOW=T2):
@@ -315,7 +321,7 @@ class TestCronRegistration(unittest.TestCase):
 
     def test_begin_resumes_the_intent_on_a_fenced_maintenance_lease(self):
         with tempfile.TemporaryDirectory() as tmp:
-            wd, begun = begin_topic(tmp)
+            wd, begun = begin_topic(tmp, now=T0)
             with hermes(tmp, [inline("cron list", EMPTY_LISTING)], WATCH_STATE_NOW=T1):
                 commit_intent(wd, begun["run_token"])
             before = int(setting(wd, "fencing_epoch"))
@@ -341,7 +347,7 @@ class TestCronRegistration(unittest.TestCase):
 
     def test_clear_names_only_the_stored_job_and_removes_nothing_itself(self):
         with tempfile.TemporaryDirectory() as tmp:
-            wd, begun = begin_topic(tmp)
+            wd, begun = begin_topic(tmp, now=T0)
             register_cron(tmp, wd, begun["run_token"])
 
             with hermes(tmp, [listing()], WATCH_STATE_NOW=T2) as log:
@@ -365,7 +371,7 @@ class TestCronRegistration(unittest.TestCase):
 
     def test_clear_reports_nothing_to_remove_when_the_job_is_already_gone(self):
         with tempfile.TemporaryDirectory() as tmp:
-            wd, begun = begin_topic(tmp)
+            wd, begun = begin_topic(tmp, now=T0)
             register_cron(tmp, wd, begun["run_token"])
             with hermes(tmp, [inline("cron list", EMPTY_LISTING)], WATCH_STATE_NOW=T2):
                 code, out = cron_cli(wd, "clear", "--run-token", begun["run_token"])
@@ -375,7 +381,7 @@ class TestCronRegistration(unittest.TestCase):
 
     def test_clear_requires_a_registration_to_clear(self):
         with tempfile.TemporaryDirectory() as tmp:
-            wd, begun = begin_topic(tmp)
+            wd, begun = begin_topic(tmp, now=T0)
             with hermes(tmp, [listing()], WATCH_STATE_NOW=T1) as log:
                 code, out = cron_cli(wd, "clear", "--run-token", begun["run_token"])
             self.assertEqual(code, 1)
@@ -384,7 +390,7 @@ class TestCronRegistration(unittest.TestCase):
 
     def test_a_cli_failure_leaves_the_intent_resumable(self):
         with tempfile.TemporaryDirectory() as tmp:
-            wd, begun = begin_topic(tmp)
+            wd, begun = begin_topic(tmp, now=T0)
             with hermes(tmp, [listing(exit_code=1)], WATCH_STATE_NOW=T1):
                 code, out = commit_intent(wd, begun["run_token"])
             self.assertEqual(code, 1)
@@ -394,7 +400,7 @@ class TestCronRegistration(unittest.TestCase):
 
     def test_topic_removal_is_blocked_until_the_cron_job_is_cleared(self):
         with tempfile.TemporaryDirectory() as tmp:
-            wd, begun = begin_topic(tmp)
+            wd, begun = begin_topic(tmp, now=T0)
             topic_id = begun["topic_id"]
             register_cron(tmp, wd, begun["run_token"])
             with env(WATCH_STATE_NOW=T2):
@@ -404,28 +410,34 @@ class TestCronRegistration(unittest.TestCase):
                 )
             self.assertEqual(code, 0, msg=final)
 
-            code, removing = run_cli(
-                "topic", "--workdir", wd, "--action", "remove", "--topic", str(topic_id), "--confirmed"
-            )
+            # A fresh lease, so the rest of the sequence moves into ITS window.
+            with env(WATCH_STATE_NOW=T2):
+                code, removing = run_cli(
+                    "topic", "--workdir", wd, "--action", "remove", "--topic", str(topic_id),
+                    "--confirmed",
+                )
             self.assertEqual((code, removing["status"]), (0, "deleting"), msg=removing)
             token = removing["run_token"]
 
-            code, refused = run_cli(
-                "topic", "--workdir", wd, "--action", "remove", "--topic", str(topic_id),
-                "--commit", "--run-token", token,
-            )
+            with env(WATCH_STATE_NOW=T3):
+                code, refused = run_cli(
+                    "topic", "--workdir", wd, "--action", "remove", "--topic", str(topic_id),
+                    "--commit", "--run-token", token,
+                )
             self.assertEqual((code, refused["code"]), (1, "cron_still_registered"))
 
-            with hermes(tmp, [listing()]):
+            with hermes(tmp, [listing()], WATCH_STATE_NOW=T3):
                 code, out = cron_cli(wd, "clear", "--run-token", token)
             self.assertEqual((code, out["action_required"]), (0, "remove"), msg=out)
-            code, out = cron_cli(wd, "clear", "--run-token", token, "--cleared")
+            with env(WATCH_STATE_NOW=T3):
+                code, out = cron_cli(wd, "clear", "--run-token", token, "--cleared")
             self.assertEqual((code, out["status"]), (0, "none"), msg=out)
 
-            code, removed = run_cli(
-                "topic", "--workdir", wd, "--action", "remove", "--topic", str(topic_id),
-                "--commit", "--run-token", token,
-            )
+            with env(WATCH_STATE_NOW=T3):
+                code, removed = run_cli(
+                    "topic", "--workdir", wd, "--action", "remove", "--topic", str(topic_id),
+                    "--commit", "--run-token", token,
+                )
             self.assertEqual((code, removed["status"]), (0, "removed"), msg=removed)
 
 
@@ -585,6 +597,52 @@ class TestSilentRules(unittest.TestCase):
             self.assertEqual(final["response_text"], "")
             self.assertNotIn("Delivery warning:", read_text(final["digest_path"]))
 
+    def test_a_failed_run_still_carries_the_delivery_warning(self):
+        """A failed run writes no digest of its own, but the PRIOR run's
+        delivery is a separate fact: spec section 6 puts any preflight
+        warning in the response.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            wd, started, final = finalized_cycle(tmp, PRIOR_EXECUTION, now=T1)
+            put_setting(wd, "cron_job_id", JOB_ID)
+            code, running = start_run(wd, T1, "0", "--scheduler-execution-id", CURRENT_EXECUTION)
+            self.assertEqual((code, running["status"]), (0, "started"), msg=running)
+
+            with hermes(
+                tmp,
+                [listing("cron_list_failed.txt"), runs("cron_runs_failed.txt")],
+                WATCH_STATE_NOW=T2,
+            ):
+                code, out = run_cli(
+                    "finalize-run", "--workdir", wd, "--run-token", running["run_token"], "--failed"
+                )
+            self.assertEqual((code, out["status"]), (0, "failed"), msg=out)
+            self.assertEqual(out["delivery"], "failed")
+            self.assertIsNone(out["digest_path"])
+            self.assertEqual(out["response_mode"], "report")
+            self.assertTrue(
+                out["response_text"].startswith(
+                    f"Delivery warning: digest {started['run_id']} generated {T1}"
+                    f" may not have reached you. Inspect {final['digest_path']}."
+                ),
+                msg=out["response_text"],
+            )
+            self.assertIn("failed before finalization", out["response_text"])
+
+    def test_a_failed_run_with_ok_preflight_reports_only_the_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wd, _, _ = finalized_cycle(tmp, PRIOR_EXECUTION, now=T1)
+            put_setting(wd, "cron_job_id", JOB_ID)
+            code, running = start_run(wd, T1, "0", "--scheduler-execution-id", CURRENT_EXECUTION)
+            with env(WATCH_STATE_NOW=T2):
+                code, out = run_cli(
+                    "finalize-run", "--workdir", wd, "--run-token", running["run_token"],
+                    "--failed", "--preflight", "ok",
+                )
+            self.assertEqual((code, out["status"]), (0, "failed"), msg=out)
+            self.assertNotIn("Delivery warning:", out["response_text"])
+            self.assertTrue(out["response_text"].startswith("Watch run "))
+
     def test_overlap_with_ok_preflight_is_silent(self):
         with tempfile.TemporaryDirectory() as tmp:
             wd, _, _ = finalized_cycle(tmp, PRIOR_EXECUTION)
@@ -645,7 +703,7 @@ class TestStatus(unittest.TestCase):
             put_setting(wd, "cron_registration", "registered")
             put_setting(wd, "cron_fingerprint", json.dumps(FINGERPRINT))
 
-            with hermes(tmp, [listing(), runs()]) as log:
+            with hermes(tmp, [listing(), runs()], WATCH_STATE_NOW=T2) as log:
                 code, out = run_cli("status", "--workdir", wd)
             self.assertEqual(code, 0, msg=out)
             # Read-only means read-only: status never subprocesses.
@@ -674,10 +732,12 @@ class TestStatus(unittest.TestCase):
 
     def test_status_reports_a_live_lease(self):
         with tempfile.TemporaryDirectory() as tmp:
-            wd, begun = begin_topic(tmp)
-            code, out = run_cli("status", "--workdir", wd)
+            wd, begun = begin_topic(tmp, now=T0)
+            with env(WATCH_STATE_NOW=T1):
+                code, out = run_cli("status", "--workdir", wd)
             self.assertEqual(code, 0, msg=out)
             self.assertEqual(out["lease"]["kind"], "run")
+            self.assertFalse(out["lease"]["expired"])
             self.assertEqual(out["lease"]["epoch"], begun["epoch"])
             self.assertTrue(out["lease"]["expires_at"])
             self.assertTrue(out["lease"]["deadline_at"])
