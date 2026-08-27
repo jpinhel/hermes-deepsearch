@@ -855,5 +855,253 @@ class TestStartRun(unittest.TestCase):
                     self.assertTrue(os.path.exists(final["digest_path"]))
 
 
+class TestTopic(unittest.TestCase):
+    def test_begin_creates_pending_topic_with_lease_and_lane(self):
+        with tempfile.TemporaryDirectory() as d:
+            wd = init_workdir(d)
+            with env(WATCH_STATE_NOW="2026-08-27T10:00:00Z"):
+                code, out = run_cli(
+                    "topic", "--workdir", wd, "--action", "begin", "--question", "What changed in QUIC?"
+                )
+            self.assertEqual(code, 0, msg=out)
+            self.assertEqual(out["slug"], "what-changed-in-quic")
+            self.assertEqual(len(out["run_token"]), 32)
+            self.assertEqual(out["epoch"], 1)
+            self.assertEqual(
+                out["brief"], {"question": "What changed in QUIC?", "facts": [], "extract_cap": 3}
+            )
+
+            lane = out["lane"]
+            self.assertEqual(sorted(lane), ["incoming_dir", "lane_id", "lane_token"])
+            self.assertTrue(os.path.isdir(lane["incoming_dir"]))
+            self.assertEqual(
+                lane["incoming_dir"],
+                os.path.join(
+                    wd, "topics", "what-changed-in-quic", "cycles", str(out["cycle_id"]), "incoming",
+                    lane["lane_id"],
+                ),
+            )
+            topic_dir = os.path.join(wd, "topics", "what-changed-in-quic")
+            self.assertEqual(stat.S_IMODE(os.stat(topic_dir).st_mode), 0o700)
+
+            topic_row = db_query(
+                wd, "SELECT slug, lifecycle, question FROM topics WHERE id = ?", (out["topic_id"],)
+            )[0]
+            self.assertEqual(topic_row, ("what-changed-in-quic", "pending", "What changed in QUIC?"))
+            self.assertEqual(
+                db_query(wd, "SELECT COUNT(*) FROM cycles WHERE id = ?", (out["cycle_id"],))[0][0], 1
+            )
+            self.assertEqual(
+                db_query(wd, "SELECT COUNT(*) FROM cycle_lanes WHERE lane_id = ?", (lane["lane_id"],))[0][0],
+                1,
+            )
+            self.assertEqual(
+                json.loads(setting(wd, "topic_bootstrap")),
+                {"topic_id": out["topic_id"], "action": "creating"},
+            )
+            self.assertEqual(
+                lease_row(wd)[3], hashlib.sha256(out["run_token"].encode()).hexdigest()
+            )
+
+    def test_begin_refused_while_topic_pending_or_active(self):
+        with tempfile.TemporaryDirectory() as d:
+            wd = init_workdir(d)
+            with env(WATCH_STATE_NOW="2026-08-27T10:00:00Z"):
+                code, first = run_cli(
+                    "topic", "--workdir", wd, "--action", "begin", "--question", "First question"
+                )
+            self.assertEqual(code, 0, msg=first)
+
+            with env(WATCH_STATE_NOW="2026-08-27T10:01:00Z"):
+                code, out = run_cli(
+                    "topic", "--workdir", wd, "--action", "begin", "--question", "Second question"
+                )
+            self.assertEqual(code, 1)
+            self.assertEqual(out["code"], "topic_exists")
+            self.assertEqual(db_query(wd, "SELECT COUNT(*) FROM topics")[0][0], 1)
+
+        with tempfile.TemporaryDirectory() as d2:
+            wd2 = init_workdir(d2)
+            add_topic(wd2, lifecycle="active")
+            code, out = run_cli(
+                "topic", "--workdir", wd2, "--action", "begin", "--question", "Another question"
+            )
+            self.assertEqual(code, 1)
+            self.assertEqual(out["code"], "topic_exists")
+
+    def test_slug_derivation_pinned(self):
+        with tempfile.TemporaryDirectory() as d:
+            wd = init_workdir(d)
+            with env(WATCH_STATE_NOW="2026-08-27T10:00:00Z"):
+                code, out = run_cli(
+                    "topic", "--workdir", wd, "--action", "begin", "--question", "What's new in QUIC?"
+                )
+            self.assertEqual(code, 0, msg=out)
+            self.assertEqual(out["slug"], "what-s-new-in-quic")
+
+    def test_invalid_explicit_slug_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            wd = init_workdir(d)
+            with env(WATCH_STATE_NOW="2026-08-27T10:00:00Z"):
+                code, out = run_cli(
+                    "topic", "--workdir", wd, "--action", "begin",
+                    "--question", "Q", "--slug", "Not Valid!",
+                )
+            self.assertEqual(code, 1)
+            self.assertEqual(out["code"], "invalid_slug")
+            self.assertIsNone(lease_row(wd))
+            self.assertEqual(db_query(wd, "SELECT COUNT(*) FROM topics")[0][0], 0)
+
+    def test_activate_before_applied_cycle_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            wd = init_workdir(d)
+            with env(WATCH_STATE_NOW="2026-08-27T10:00:00Z"):
+                code, begin = run_cli(
+                    "topic", "--workdir", wd, "--action", "begin", "--question", "Q1"
+                )
+            self.assertEqual(code, 0, msg=begin)
+
+            code, out = run_cli(
+                "topic", "--workdir", wd, "--action", "activate",
+                "--run-token", begin["run_token"], "--topic", str(begin["topic_id"]),
+            )
+            self.assertEqual(code, 1)
+            self.assertEqual(out["code"], "not_applied")
+            self.assertEqual(
+                db_query(wd, "SELECT lifecycle FROM topics WHERE id = ?", (begin["topic_id"],))[0][0],
+                "pending",
+            )
+
+    def test_activate_happy_path_flips_to_active_and_clears_bootstrap(self):
+        with tempfile.TemporaryDirectory() as d:
+            wd = init_workdir(d)
+            with env(WATCH_STATE_NOW="2026-08-27T10:00:00Z"):
+                code, begin = run_cli(
+                    "topic", "--workdir", wd, "--action", "begin", "--question", "Q1"
+                )
+            self.assertEqual(code, 0, msg=begin)
+            conn = watch_state.open_db(wd)
+            try:
+                conn.execute("UPDATE cycles SET applied = 1 WHERE id = ?", (begin["cycle_id"],))
+            finally:
+                conn.close()
+
+            code, out = run_cli(
+                "topic", "--workdir", wd, "--action", "activate",
+                "--run-token", begin["run_token"], "--topic", str(begin["topic_id"]),
+            )
+            self.assertEqual((code, out), (0, {"status": "active"}))
+            self.assertEqual(
+                db_query(wd, "SELECT lifecycle FROM topics WHERE id = ?", (begin["topic_id"],))[0][0],
+                "active",
+            )
+            self.assertIsNone(setting(wd, "topic_bootstrap"))
+
+    def test_abort_removes_rows_and_directory(self):
+        with tempfile.TemporaryDirectory() as d:
+            wd = init_workdir(d)
+            with env(WATCH_STATE_NOW="2026-08-27T10:00:00Z"):
+                code, begin = run_cli(
+                    "topic", "--workdir", wd, "--action", "begin", "--question", "Q1"
+                )
+            self.assertEqual(code, 0, msg=begin)
+            topic_dir = os.path.join(wd, "topics", begin["slug"])
+            self.assertTrue(os.path.isdir(topic_dir))
+
+            code, out = run_cli(
+                "topic", "--workdir", wd, "--action", "abort",
+                "--run-token", begin["run_token"], "--topic", str(begin["topic_id"]),
+            )
+            self.assertEqual((code, out), (0, {"status": "aborted"}))
+            self.assertFalse(os.path.exists(topic_dir))
+            self.assertEqual(db_query(wd, "SELECT COUNT(*) FROM topics")[0][0], 0)
+            self.assertEqual(db_query(wd, "SELECT COUNT(*) FROM cycles")[0][0], 0)
+            self.assertEqual(db_query(wd, "SELECT COUNT(*) FROM cycle_lanes")[0][0], 0)
+            self.assertIsNone(setting(wd, "topic_bootstrap"))
+            # Abort does not clear the lease -- the caller runs finalize-run --failed.
+            self.assertIsNotNone(lease_row(wd))
+
+    def test_remove_without_confirmed_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            wd = init_workdir(d)
+            topic_id = add_topic(wd, lifecycle="active")
+            code, out = run_cli(
+                "topic", "--workdir", wd, "--action", "remove", "--topic", str(topic_id)
+            )
+            self.assertEqual(code, 1)
+            self.assertEqual(out["code"], "confirmation_required")
+            self.assertIsNone(lease_row(wd))
+            self.assertEqual(
+                db_query(wd, "SELECT lifecycle FROM topics WHERE id = ?", (topic_id,))[0][0], "active"
+            )
+
+    def test_remove_marks_deleting_then_commit_deletes(self):
+        with tempfile.TemporaryDirectory() as d:
+            wd = init_workdir(d)
+            topic_id = add_topic(wd, slug="topic-one", lifecycle="active")
+            os.makedirs(os.path.join(wd, "topics", "topic-one"), mode=0o700)
+
+            with env(WATCH_STATE_NOW="2026-08-27T10:00:00Z"):
+                code, out = run_cli(
+                    "topic", "--workdir", wd, "--action", "remove",
+                    "--topic", str(topic_id), "--confirmed",
+                )
+            self.assertEqual(code, 0, msg=out)
+            self.assertEqual(out["status"], "deleting")
+            self.assertEqual(len(out["run_token"]), 32)
+            self.assertEqual(
+                db_query(wd, "SELECT lifecycle FROM topics WHERE id = ?", (topic_id,))[0][0], "deleting"
+            )
+            self.assertEqual(
+                json.loads(setting(wd, "topic_bootstrap")), {"topic_id": topic_id, "action": "removing"}
+            )
+
+            code, final = run_cli(
+                "topic", "--workdir", wd, "--action", "remove",
+                "--topic", str(topic_id), "--commit", "--run-token", out["run_token"],
+            )
+            self.assertEqual((code, final), (0, {"status": "removed"}))
+            self.assertEqual(db_query(wd, "SELECT COUNT(*) FROM topics")[0][0], 0)
+            self.assertFalse(os.path.exists(os.path.join(wd, "topics", "topic-one")))
+            self.assertIsNone(setting(wd, "topic_bootstrap"))
+            self.assertIsNone(lease_row(wd))
+
+    def test_remove_commit_refused_when_cron_still_registered(self):
+        with tempfile.TemporaryDirectory() as d:
+            wd = init_workdir(d)
+            topic_id = add_topic(wd, slug="topic-one", lifecycle="active")
+            conn = watch_state.open_db(wd)
+            try:
+                watch_state.set_setting(conn, "cron_registration", "registered")
+            finally:
+                conn.close()
+
+            with env(WATCH_STATE_NOW="2026-08-27T10:00:00Z"):
+                code, begin = run_cli(
+                    "topic", "--workdir", wd, "--action", "remove",
+                    "--topic", str(topic_id), "--confirmed",
+                )
+            self.assertEqual(code, 0, msg=begin)
+
+            code, out = run_cli(
+                "topic", "--workdir", wd, "--action", "remove",
+                "--topic", str(topic_id), "--commit", "--run-token", begin["run_token"],
+            )
+            self.assertEqual(code, 1)
+            self.assertEqual(out["code"], "cron_still_registered")
+            self.assertEqual(db_query(wd, "SELECT COUNT(*) FROM topics")[0][0], 1)
+
+    def test_remove_unknown_topic_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            wd = init_workdir(d)
+            code, out = run_cli(
+                "topic", "--workdir", wd, "--action", "remove",
+                "--topic", "999", "--confirmed",
+            )
+            self.assertEqual(code, 1)
+            self.assertEqual(out["code"], "unknown_topic")
+            self.assertIsNone(lease_row(wd))
+
+
 if __name__ == "__main__":
     unittest.main()

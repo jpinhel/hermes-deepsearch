@@ -21,6 +21,7 @@ import os
 import platform
 import re
 import secrets
+import shutil
 import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
@@ -825,6 +826,17 @@ def _select_topic(conn: sqlite3.Connection, lifecycle: str):
     ).fetchone()
 
 
+def incoming_dir(workdir: str, slug: str, cycle_id, lane_id: str) -> str:
+    """Path to one lane's incoming-extraction directory:
+    <workdir>/topics/<slug>/cycles/<cycle-id>/incoming/<lane-id>.
+
+    The single formula for this layout (spec section 2) -- every caller that
+    builds an incoming path, including topic --action=begin, goes through
+    here so the layout only exists in one place.
+    """
+    return os.path.join(workdir, "topics", slug, "cycles", str(cycle_id), "incoming", lane_id)
+
+
 def create_cycle(conn, topic_id: int, run_id: str, run_token: str, scheduler_execution_id):
     """Create a cycle and its open discovery lane, inside the caller's transaction.
 
@@ -1010,11 +1022,11 @@ def cmd_start_run(args: argparse.Namespace) -> dict:
                 cycle_id, lane_id, lane_token = create_cycle(
                     conn, topic_id, run_id, run_token, args.scheduler_execution_id
                 )
-            incoming_dir = os.path.join(
-                workdir, "topics", slug, "cycles", str(cycle_id), "incoming", lane_id
-            )
-            if not adopted:
-                _makedirs_0700(incoming_dir)
+            incoming = incoming_dir(workdir, slug, cycle_id, lane_id)
+            # Always re-assert the directory, even on the adopted path: the
+            # call is idempotent, and an adopted run must still find the
+            # directory topic --action=begin created for it (spec section 8.1).
+            _makedirs_0700(incoming)
         except BaseException:
             conn.execute("ROLLBACK")
             if not adopted:
@@ -1022,7 +1034,7 @@ def cmd_start_run(args: argparse.Namespace) -> dict:
             raise
         conn.execute("COMMIT")
 
-        lane = {"lane_id": lane_id, "lane_token": lane_token, "incoming_dir": incoming_dir}
+        lane = {"lane_id": lane_id, "lane_token": lane_token, "incoming_dir": incoming}
         return {
             "status": "started",
             "run_id": run_id,
@@ -1133,8 +1145,290 @@ def cmd_finalize_run(args: argparse.Namespace) -> dict:
 
 
 # ============================================================
-# Topic (added by a later task)
+# Topic
 # ============================================================
+# Phase 1 is single-topic (spec section 12.1): begin refuses while a
+# pending or active topic already exists. begin/remove-initiate acquire the
+# singleton run lease themselves (like start-run); activate/abort/
+# remove-commit are authorized against a lease already held by the caller.
+
+def _derive_slug(question: str) -> str:
+    """Derive a path-safe slug from a free-text question: lowercase, every
+    run of non [a-z0-9] characters becomes one '-', leading/trailing '-'
+    trimmed, then capped at 64 characters (spec section 9).
+    """
+    collapsed = re.sub(r"[^a-z0-9]+", "-", question.lower())
+    return collapsed.strip("-")[:64]
+
+
+def _resolve_topic_slug(question: str, explicit) -> str:
+    """An explicit --slug is validated as-is; otherwise one is derived from
+    the question. Either way it must match SLUG_PATTERN before it becomes a
+    path component.
+    """
+    slug = explicit if explicit else _derive_slug(question)
+    if not SLUG_PATTERN.match(slug):
+        raise WatchError(f"invalid slug: {slug!r}", code="invalid_slug")
+    return slug
+
+
+def _topic_dir(workdir: str, slug: str) -> str:
+    return os.path.join(workdir, "topics", slug)
+
+
+def _remove_topic_tree(workdir: str, slug: str) -> None:
+    """Delete topics/<slug> for an aborted or removed topic.
+
+    slug is validated against SLUG_PATTERN everywhere it enters the
+    database, but this still confirms the resolved path lands inside the
+    resolved workdir root before deleting anything -- helper-generated
+    paths only (spec section 9).
+    """
+    path = _topic_dir(workdir, slug)
+    real = os.path.realpath(path)
+    if os.path.commonpath([real, workdir]) != workdir:
+        raise WatchError(f"refusing to remove path outside workdir: {path}", code="unsafe_path")
+    if os.path.isdir(real):
+        shutil.rmtree(real)
+
+
+def _delete_topic_cascade(conn: sqlite3.Connection, topic_id: int) -> None:
+    """Delete every row that traces back to one topic, children before
+    parents so foreign_keys=ON never blocks a delete. Shared by
+    topic --action=abort and topic --action=remove --commit.
+    """
+    conn.execute(
+        "DELETE FROM cycle_findings WHERE cycle_id IN (SELECT id FROM cycles WHERE topic_id = ?)",
+        (topic_id,),
+    )
+    conn.execute(
+        "DELETE FROM cycle_extracts WHERE cycle_id IN (SELECT id FROM cycles WHERE topic_id = ?)",
+        (topic_id,),
+    )
+    conn.execute(
+        "DELETE FROM cycle_lanes WHERE cycle_id IN (SELECT id FROM cycles WHERE topic_id = ?)",
+        (topic_id,),
+    )
+    conn.execute("DELETE FROM cycles WHERE topic_id = ?", (topic_id,))
+    conn.execute(
+        "DELETE FROM fact_sources WHERE fact_id IN (SELECT id FROM facts WHERE topic_id = ?)",
+        (topic_id,),
+    )
+    conn.execute("DELETE FROM facts WHERE topic_id = ?", (topic_id,))
+    conn.execute("DELETE FROM sources WHERE topic_id = ?", (topic_id,))
+    conn.execute("DELETE FROM topics WHERE id = ?", (topic_id,))
+
+
+def _require_run_token_arg(args: argparse.Namespace) -> str:
+    if not args.run_token:
+        raise WatchError("--run-token is required", code="missing_run_token")
+    return args.run_token
+
+
+def _require_topic_id_arg(args: argparse.Namespace) -> int:
+    if args.topic is None:
+        raise WatchError("--topic is required", code="missing_topic")
+    return args.topic
+
+
+def _load_topic(conn: sqlite3.Connection, topic_id: int) -> dict:
+    row = conn.execute("SELECT lifecycle, slug FROM topics WHERE id = ?", (topic_id,)).fetchone()
+    if row is None:
+        raise WatchError(f"unknown topic: {topic_id}", code="unknown_topic")
+    return {"lifecycle": row[0], "slug": row[1]}
+
+
+def _topic_begin(args: argparse.Namespace) -> dict:
+    workdir = _resolve_workdir(args.workdir)
+    conn = open_db(workdir)
+    try:
+        if not args.question:
+            raise WatchError("--question is required", code="missing_question")
+        question = args.question
+
+        # Phase 1 is single-topic: a stuck pending topic must be aborted
+        # before a new one can begin (spec section 12.1).
+        existing = conn.execute(
+            "SELECT id FROM topics WHERE lifecycle IN ('pending', 'active') LIMIT 1"
+        ).fetchone()
+        if existing is not None:
+            raise WatchError(
+                "a pending or active topic already exists; abort it first",
+                code="topic_exists",
+            )
+
+        slug = _resolve_topic_slug(question, args.slug)
+        if conn.execute("SELECT id FROM topics WHERE slug = ?", (slug,)).fetchone() is not None:
+            raise WatchError(f"slug already in use: {slug}", code="slug_exists")
+
+        timeout = child_timeout_seconds(conn)
+        run_id, token, epoch = acquire_lease(conn, "run", timeout + LEASE_MARGIN_SECONDS)
+
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            now = now_iso()
+            topic_id = conn.execute(
+                "INSERT INTO topics (slug, lifecycle, question, summary, created_at)"
+                " VALUES (?, 'pending', ?, '', ?)",
+                (slug, question, now),
+            ).lastrowid
+            _makedirs_0700(_topic_dir(workdir, slug))
+
+            cycle_id, lane_id, lane_token = create_cycle(conn, topic_id, run_id, token, None)
+            incoming = incoming_dir(workdir, slug, cycle_id, lane_id)
+            _makedirs_0700(incoming)
+
+            set_setting(
+                conn, "topic_bootstrap", json.dumps({"topic_id": topic_id, "action": "creating"})
+            )
+        except BaseException:
+            conn.execute("ROLLBACK")
+            _release_failed_start(conn, token)
+            raise
+        conn.execute("COMMIT")
+
+        return {
+            "topic_id": topic_id,
+            "slug": slug,
+            "run_id": run_id,
+            "run_token": token,
+            "epoch": epoch,
+            "cycle_id": cycle_id,
+            "lane": {"lane_id": lane_id, "lane_token": lane_token, "incoming_dir": incoming},
+            "brief": {"question": question, "facts": [], "extract_cap": DISCOVERY_EXTRACT_CAP},
+        }
+    finally:
+        conn.close()
+
+
+def _topic_activate(args: argparse.Namespace) -> dict:
+    workdir = _resolve_workdir(args.workdir)
+    token = _require_run_token_arg(args)
+    topic_id = _require_topic_id_arg(args)
+    conn = open_db(workdir)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            require_run_token(conn, token)
+            topic = _load_topic(conn, topic_id)
+            if topic["lifecycle"] != "pending":
+                raise WatchError(f"topic {topic_id} is not pending", code="not_pending")
+            applied = conn.execute(
+                "SELECT COUNT(*) FROM cycles WHERE topic_id = ? AND applied = 1", (topic_id,)
+            ).fetchone()[0]
+            if applied == 0:
+                raise WatchError(f"topic {topic_id} has no applied cycle yet", code="not_applied")
+            conn.execute("UPDATE topics SET lifecycle = 'active' WHERE id = ?", (topic_id,))
+            conn.execute("DELETE FROM settings WHERE key = 'topic_bootstrap'")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
+        return {"status": "active"}
+    finally:
+        conn.close()
+
+
+def _topic_abort(args: argparse.Namespace) -> dict:
+    workdir = _resolve_workdir(args.workdir)
+    token = _require_run_token_arg(args)
+    topic_id = _require_topic_id_arg(args)
+    conn = open_db(workdir)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            require_run_token(conn, token)
+            topic = _load_topic(conn, topic_id)
+            if topic["lifecycle"] != "pending":
+                raise WatchError(f"topic {topic_id} is not pending", code="not_pending")
+            _delete_topic_cascade(conn, topic_id)
+            conn.execute("DELETE FROM settings WHERE key = 'topic_bootstrap'")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
+        # The caller runs finalize-run --failed next; abort itself does not
+        # touch the lease (shared-context.md cross-task ruling).
+        _remove_topic_tree(workdir, topic["slug"])
+        return {"status": "aborted"}
+    finally:
+        conn.close()
+
+
+def _topic_remove_initiate(args: argparse.Namespace) -> dict:
+    if not args.confirmed:
+        raise WatchError("removal requires --confirmed", code="confirmation_required")
+    topic_id = _require_topic_id_arg(args)
+    workdir = _resolve_workdir(args.workdir)
+    conn = open_db(workdir)
+    try:
+        _load_topic(conn, topic_id)  # raises unknown_topic if absent
+
+        timeout = child_timeout_seconds(conn)
+        run_id, token, epoch = acquire_lease(conn, "run", timeout + LEASE_MARGIN_SECONDS)
+
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("UPDATE topics SET lifecycle = 'deleting' WHERE id = ?", (topic_id,))
+            set_setting(
+                conn, "topic_bootstrap", json.dumps({"topic_id": topic_id, "action": "removing"})
+            )
+        except BaseException:
+            conn.execute("ROLLBACK")
+            _release_failed_start(conn, token)
+            raise
+        conn.execute("COMMIT")
+        return {"status": "deleting", "run_token": token, "epoch": epoch}
+    finally:
+        conn.close()
+
+
+def _topic_remove_commit(args: argparse.Namespace) -> dict:
+    workdir = _resolve_workdir(args.workdir)
+    token = _require_run_token_arg(args)
+    topic_id = _require_topic_id_arg(args)
+    conn = open_db(workdir)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            require_run_token(conn, token)
+            topic = _load_topic(conn, topic_id)
+            if topic["lifecycle"] != "deleting":
+                raise WatchError(f"topic {topic_id} is not pending deletion", code="not_deleting")
+            # Task 6 owns cron_registration; until it runs, settings default
+            # it to 'none' so this guard is testable today.
+            cron_registration = get_setting(conn, "cron_registration", "none")
+            if cron_registration != "none":
+                raise WatchError(
+                    "cron job is still registered; run cron --action=clear first",
+                    code="cron_still_registered",
+                )
+            _delete_topic_cascade(conn, topic_id)
+            conn.execute("DELETE FROM settings WHERE key = 'topic_bootstrap'")
+            # Unlike abort, the commit is the terminal step: it gives the
+            # lease back itself (shared-context.md cross-task ruling).
+            _clear_lease(conn, _hash_token(token))
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
+        _remove_topic_tree(workdir, topic["slug"])
+        return {"status": "removed"}
+    finally:
+        conn.close()
+
+
+def cmd_topic(args: argparse.Namespace) -> dict:
+    if args.action == "begin":
+        return _topic_begin(args)
+    if args.action == "activate":
+        return _topic_activate(args)
+    if args.action == "abort":
+        return _topic_abort(args)
+    # action == "remove": two phases distinguished by --commit.
+    if args.commit:
+        return _topic_remove_commit(args)
+    return _topic_remove_initiate(args)
 
 # ============================================================
 # Lanes / extracts (added by a later task)
@@ -1216,7 +1510,17 @@ def _build_parser() -> argparse.ArgumentParser:
     # command; the conservative default keeps [SILENT] out of reach until then.
     p_finalize_run.add_argument("--preflight", choices=("ok", "failed", "unknown"), default="unknown")
 
-    # Later tasks add subparsers here: topic, cron, delivery-preflight,
+    p_topic = subparsers.add_parser("topic")
+    p_topic.add_argument("--workdir", default=DEFAULT_WORKDIR)
+    p_topic.add_argument("--action", required=True, choices=("begin", "activate", "abort", "remove"))
+    p_topic.add_argument("--question", default=None)
+    p_topic.add_argument("--slug", default=None)
+    p_topic.add_argument("--run-token", default=None)
+    p_topic.add_argument("--topic", type=int, default=None)
+    p_topic.add_argument("--confirmed", action="store_true")
+    p_topic.add_argument("--commit", action="store_true")
+
+    # Later tasks add subparsers here: cron, delivery-preflight,
     # register-extract, ingest-extracts, candidate-context, apply-cycle,
     # status. Unknown commands stay a usage error.
 
@@ -1227,6 +1531,7 @@ _COMMANDS = {
     "init": cmd_init,
     "start-run": cmd_start_run,
     "finalize-run": cmd_finalize_run,
+    "topic": cmd_topic,
 }
 
 
