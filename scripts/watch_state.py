@@ -23,7 +23,10 @@ import re
 import secrets
 import shutil
 import sqlite3
+import stat
 import sys
+import urllib.parse
+import zlib
 from datetime import datetime, timedelta, timezone
 
 # ============================================================
@@ -362,6 +365,10 @@ CREATE TABLE cycle_lanes (
   cycle_id INTEGER NOT NULL REFERENCES cycles(id),
   kind TEXT NOT NULL CHECK (kind IN ('discovery')),   -- P2 adds 'refresh'
   token_hash TEXT,                           -- NULL once sealing begins (token revoked)
+  revoked_token_hash TEXT,                   -- the hash token_hash held before revocation, so a
+                                             -- late register-extract is told 'lane_sealed' rather
+                                             -- than the misleading 'stale_token'. Grants nothing:
+                                             -- it is only ever matched to produce a refusal.
   seal_state TEXT NOT NULL DEFAULT 'open'
     CHECK (seal_state IN ('open','sealing','sealed','discarded')),
   join_status TEXT CHECK (join_status IN ('joined_success','unjoined')),
@@ -376,7 +383,11 @@ CREATE TABLE cycle_extracts (
   kind TEXT NOT NULL CHECK (kind IN ('file','candidate')),
   handle TEXT,                               -- 'x1','x2',... or NULL for unknown artifacts
   canonical_url TEXT,
-  filename TEXT,
+  filename TEXT,                             -- registered filename, or the child-controlled name
+                                             -- of an unregistered artifact (metadata only)
+  quarantine_name TEXT,                      -- helper-generated destination under quarantine/;
+                                             -- written and committed BEFORE the move, so an
+                                             -- interrupted move is replayable (spec section 4)
   state TEXT NOT NULL CHECK (state IN ('registered','snapshotted','quarantined','missing','invalid')),
   reason TEXT,
   size_bytes INTEGER,
@@ -803,8 +814,8 @@ def resume_pending(conn: sqlite3.Connection) -> int:
 
     Runs inside the caller's transaction. A crashed run never learns its own
     outcome, so the next run records the abandonment rather than inventing a
-    delivery result (spec section 5.3). Task 4 extends this with lane
-    reconciliation for a crashed seal.
+    delivery result (spec section 5.3). The filesystem half of that recovery
+    is resume_sealing_lanes(), which runs outside any transaction.
     """
     epoch = int(get_setting(conn, "fencing_epoch", "0"))
     cursor = conn.execute(
@@ -826,15 +837,35 @@ def _select_topic(conn: sqlite3.Connection, lifecycle: str):
     ).fetchone()
 
 
-def incoming_dir(workdir: str, slug: str, cycle_id, lane_id: str) -> str:
-    """Path to one lane's incoming-extraction directory:
-    <workdir>/topics/<slug>/cycles/<cycle-id>/incoming/<lane-id>.
-
-    The single formula for this layout (spec section 2) -- every caller that
-    builds an incoming path, including topic --action=begin, goes through
-    here so the layout only exists in one place.
+def cycle_dir(workdir: str, slug: str, cycle_id) -> str:
+    """<workdir>/topics/<slug>/cycles/<cycle-id> -- the root of one cycle's
+    filesystem layout (spec section 2). Every lane, sealed, and quarantine
+    path below is derived from here, so the layout exists in one place only
+    and no caller ever hand-builds a path.
     """
-    return os.path.join(workdir, "topics", slug, "cycles", str(cycle_id), "incoming", lane_id)
+    return os.path.join(workdir, "topics", slug, "cycles", str(cycle_id))
+
+
+def incoming_dir(workdir: str, slug: str, cycle_id, lane_id: str) -> str:
+    """One lane's incoming-extraction directory: fixed filenames live here
+    while the child that owns the lane token may still write.
+    """
+    return os.path.join(cycle_dir(workdir, slug, cycle_id), "incoming", lane_id)
+
+
+def sealed_dir(workdir: str, slug: str, cycle_id, lane_id: str) -> str:
+    """Where a lane directory lands once it is atomically detached from the
+    child that wrote it. Sibling of incoming/, so the rename never crosses a
+    filesystem.
+    """
+    return os.path.join(cycle_dir(workdir, slug, cycle_id), "sealed", lane_id)
+
+
+def quarantine_dir(workdir: str, slug: str, cycle_id) -> str:
+    """Per-cycle home of helper-renamed unregistered or invalid artifacts.
+    Nothing under here is ever evidence.
+    """
+    return os.path.join(cycle_dir(workdir, slug, cycle_id), "quarantine")
 
 
 def create_cycle(conn, topic_id: int, run_id: str, run_token: str, scheduler_execution_id):
@@ -995,6 +1026,14 @@ def cmd_start_run(args: argparse.Namespace) -> dict:
                 raise
             lifecycle = "active"
 
+        # Token-bearing recovery, before this pass does any work of its own:
+        # finish sealing whatever a crashed run left mid-flight, then reclaim
+        # expired cycle artifacts (spec section 4). Both are idempotent, and
+        # they run here rather than after the cycle transaction so that even a
+        # refused pass (no topic to run) still performs the recovery.
+        resume_sealing_lanes(conn, workdir)
+        cleanup(conn, workdir)
+
         conn.execute("BEGIN IMMEDIATE")
         try:
             lease = require_run_token(conn, run_token)
@@ -1139,6 +1178,12 @@ def cmd_finalize_run(args: argparse.Namespace) -> dict:
             conn.execute("ROLLBACK")
             raise
         conn.execute("COMMIT")
+
+        # The run is terminal now, so this pass can both finish any lane left
+        # mid-seal and reclaim the artifacts the cycle just retired
+        # (spec section 4: resume sealing before cleanup, never the reverse).
+        resume_sealing_lanes(conn, workdir)
+        cleanup(conn, workdir)
         return result
     finally:
         conn.close()
@@ -1431,8 +1476,848 @@ def cmd_topic(args: argparse.Namespace) -> dict:
     return _topic_remove_initiate(args)
 
 # ============================================================
-# Lanes / extracts (added by a later task)
+# Lanes / extracts
 # ============================================================
+# A discovery lane is the only channel through which a delegated child's bytes
+# can become evidence. Sealing is a recoverable state machine
+# (open -> sealing -> sealed | discarded) because no transaction covers both
+# SQLite and the filesystem: each step is either a committed journal entry
+# followed by a filesystem move, or a move followed by a commit that tolerates
+# having already happened. Every crash point therefore converges on the next
+# reconcile, and none of them needs the child's token back (spec section 4).
+
+MAX_EXTRACT_BYTES = 2 * 1024 * 1024
+MAX_URL_CHARS = 2048
+LANE_ID_PATTERN = re.compile(r"^[0-9a-f]{2,64}$")
+LANE_JOIN_STATUSES = ("joined_success", "unjoined")
+
+# Cycle-artifact retention (spec sections 4 and 10).
+CLEANUP_MAX_AGE_DAYS = 7
+CLEANUP_MAX_BYTES = 50 * 1024 * 1024
+
+TERMINAL_RUN_STATUSES_SQL = "'finalized', 'failed', 'abandoned'"
+
+# Not every platform defines O_NOFOLLOW; where it is missing the scan still
+# refuses symlinks through scandir/fstat, it just cannot do it atomically.
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def canonicalize_url(url: str) -> str:
+    """Canonical form of a registered source URL: lowercase scheme and host,
+    no fragment, no default port. Everything else -- path case, query, and
+    any '..' the child put in the path -- is preserved verbatim, because the
+    URL is data that is never turned into a filesystem path.
+    """
+    text = (url or "").strip()
+    if not text:
+        raise WatchError("--url is required", code="invalid_url")
+    if len(text) > MAX_URL_CHARS:
+        raise WatchError(f"url is longer than {MAX_URL_CHARS} characters", code="invalid_url")
+    try:
+        parts = urllib.parse.urlsplit(text)
+        scheme = parts.scheme.lower()
+        host = parts.hostname
+        port = parts.port
+    except ValueError as exc:
+        raise WatchError(f"unparseable url: {exc}", code="invalid_url") from None
+
+    if scheme not in ("http", "https"):
+        raise WatchError(
+            f"only http and https urls can be registered, not {scheme or '(no scheme)'!r}",
+            code="invalid_url",
+        )
+    if not host:
+        raise WatchError("url has no host", code="invalid_url")
+
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None and port != (80 if scheme == "http" else 443):
+        netloc = f"{netloc}:{port}"
+    userinfo = parts.netloc.rpartition("@")[0]
+    if userinfo:
+        netloc = f"{userinfo}@{netloc}"
+    return urllib.parse.urlunsplit((scheme, netloc, parts.path, parts.query, ""))
+
+
+def _is_real_dir(path: str) -> bool:
+    """True only for a directory that is not itself a symlink."""
+    return os.path.isdir(path) and not os.path.islink(path)
+
+
+_LANE_COLUMNS = ("lane_id", "cycle_id", "seal_state", "join_status", "expected_paths", "slug")
+
+
+def _load_lane(conn: sqlite3.Connection, lane_id: str):
+    """The one row every lane operation works from, joined to its topic slug
+    so path helpers have everything they need.
+    """
+    row = conn.execute(
+        "SELECT l.lane_id, l.cycle_id, l.seal_state, l.join_status, l.expected_paths, t.slug"
+        " FROM cycle_lanes l JOIN cycles c ON c.id = l.cycle_id JOIN topics t ON t.id = c.topic_id"
+        " WHERE l.lane_id = ?",
+        (lane_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    lane = dict(zip(_LANE_COLUMNS, row))
+    if not SLUG_PATTERN.match(lane["slug"]):
+        raise WatchError(
+            f"topic slug is not a safe path component: {lane['slug']!r}", code="invalid_slug"
+        )
+    return lane
+
+
+# ------------------------------------------------------------
+# register-extract
+# ------------------------------------------------------------
+
+def cmd_register_extract(args: argparse.Namespace) -> dict:
+    """Hand the child one fixed, helper-generated path per canonical URL.
+
+    The child never proposes a path and never names a file: it presents its
+    lane token and a URL, and gets back a handle plus the only path in this
+    lane it is allowed to write. Registering the same URL twice is the same
+    registration, so a retrying child does not burn its extract budget.
+    """
+    workdir = _resolve_workdir(args.workdir)
+    if not args.lane_token:
+        raise WatchError("--lane-token is required", code="missing_lane_token")
+    canonical = canonicalize_url(args.url)
+
+    conn = open_db(workdir)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            token_hash = _hash_token(args.lane_token)
+            row = conn.execute(
+                "SELECT lane_id, cycle_id, seal_state FROM cycle_lanes WHERE token_hash = ?",
+                (token_hash,),
+            ).fetchone()
+            if row is None:
+                # The token is gone. If it is the hash sealing revoked, say so
+                # plainly rather than pretending the token was never valid.
+                revoked = conn.execute(
+                    "SELECT 1 FROM cycle_lanes WHERE revoked_token_hash = ?", (token_hash,)
+                ).fetchone()
+                if revoked is not None:
+                    raise WatchError(
+                        "this lane is sealed and accepts no further extracts", code="lane_sealed"
+                    )
+                raise WatchError("lane token does not match an open lane", code="stale_token")
+
+            lane_id, cycle_id, seal_state = row
+            if seal_state != "open":
+                raise WatchError(
+                    f"this lane is {seal_state} and accepts no further extracts", code="lane_sealed"
+                )
+            slug = _load_lane(conn, lane_id)["slug"]
+
+            existing = conn.execute(
+                "SELECT handle, filename FROM cycle_extracts"
+                " WHERE lane_id = ? AND kind = 'file' AND canonical_url = ? ORDER BY id LIMIT 1",
+                (lane_id, canonical),
+            ).fetchone()
+            if existing is None:
+                registered = conn.execute(
+                    "SELECT COUNT(*) FROM cycle_extracts"
+                    " WHERE lane_id = ? AND kind = 'file' AND state = 'registered'",
+                    (lane_id,),
+                ).fetchone()[0]
+                if registered >= DISCOVERY_EXTRACT_CAP:
+                    raise WatchError(
+                        f"this lane already registered {DISCOVERY_EXTRACT_CAP} extracts",
+                        code="extract_cap",
+                    )
+                ordinal = registered + 1
+                handle, filename = f"x{ordinal}", f"extract-{ordinal}.md"
+                conn.execute(
+                    "INSERT INTO cycle_extracts (cycle_id, lane_id, kind, handle, canonical_url,"
+                    " filename, state, created_at) VALUES (?, ?, 'file', ?, ?, ?, 'registered', ?)",
+                    (cycle_id, lane_id, handle, canonical, filename, now_iso()),
+                )
+            else:
+                handle, filename = existing
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
+
+        incoming = incoming_dir(workdir, slug, cycle_id, lane_id)
+        _reject_symlinked_path(incoming)
+        return {"handle": handle, "path": os.path.join(incoming, filename)}
+    finally:
+        conn.close()
+
+
+# ------------------------------------------------------------
+# Sealing: quarantine journal
+# ------------------------------------------------------------
+
+def _artifact_reason(entry: os.DirEntry) -> str:
+    if entry.is_symlink():
+        return "symlink"
+    if entry.is_dir(follow_symlinks=False):
+        return "directory"
+    if entry.is_file(follow_symlinks=False):
+        return "unregistered_file"
+    return "unexpected_artifact"
+
+
+def _entry_size(entry: os.DirEntry):
+    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+        return None
+    return entry.stat(follow_symlinks=False).st_size
+
+
+def _quarantine_source_path(workdir: str, lane: dict, filename: str) -> str:
+    """Where a journaled artifact is moved FROM.
+
+    A bare name is an entry inside the lane's sealed directory. The two
+    directory-level cases journal '<incoming|sealed>/<lane-id>' instead, which
+    is read relative to the cycle directory.
+    """
+    root = cycle_dir(workdir, lane["slug"], lane["cycle_id"])
+    if "/" in filename:
+        return os.path.join(root, filename)
+    return os.path.join(sealed_dir(workdir, lane["slug"], lane["cycle_id"], lane["lane_id"]), filename)
+
+
+def _finish_quarantine_move(workdir: str, lane: dict, filename: str, quarantine_name: str) -> None:
+    """Carry out (or replay) one journaled move.
+
+    Does nothing when the source is already gone (the move ran) or when the
+    journaled destination is occupied (the move ran, and something else has
+    since taken the source path). Quarantined bytes are never overwritten.
+    """
+    source = _quarantine_source_path(workdir, lane, filename)
+    if not os.path.lexists(source):
+        return
+    destination_dir = quarantine_dir(workdir, lane["slug"], lane["cycle_id"])
+    _reject_symlinked_path(destination_dir)
+    _makedirs_0700(destination_dir)
+    destination = os.path.join(destination_dir, quarantine_name)
+    if os.path.lexists(destination):
+        return
+    os.rename(source, destination)
+
+
+def _quarantine_artifact(
+    conn: sqlite3.Connection,
+    lane: dict,
+    workdir: str,
+    *,
+    filename: str,
+    reason: str,
+    size_bytes=None,
+    row_id=None,
+    state: str = "quarantined",
+) -> None:
+    """Detach one artifact's bytes, journal first.
+
+    The row naming the helper-generated destination is committed BEFORE the
+    rename, so a crash in between leaves a replayable intent rather than an
+    orphaned file. `row_id` updates an existing registered row in place (an
+    invalid or unjoined extract); otherwise a fresh row records an artifact
+    nobody registered, keeping the child-controlled name as metadata only.
+    """
+    quarantine_name = "q-" + secrets.token_hex(8)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if row_id is None:
+            conn.execute(
+                "INSERT INTO cycle_extracts (cycle_id, lane_id, kind, handle, filename,"
+                " quarantine_name, state, reason, size_bytes, created_at)"
+                " VALUES (?, ?, 'file', NULL, ?, ?, ?, ?, ?, ?)",
+                (
+                    lane["cycle_id"], lane["lane_id"], filename, quarantine_name,
+                    state, reason, size_bytes, now_iso(),
+                ),
+            )
+        else:
+            conn.execute(
+                "UPDATE cycle_extracts SET state = ?, reason = ?, size_bytes = ?,"
+                " quarantine_name = ? WHERE id = ?",
+                (state, reason, size_bytes, quarantine_name, row_id),
+            )
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+
+    _fault("quarantine_mid")
+    _finish_quarantine_move(workdir, lane, filename, quarantine_name)
+
+
+def _complete_pending_quarantines(conn: sqlite3.Connection, lane: dict, workdir: str) -> None:
+    """Replay every move whose journal row is committed but whose bytes are
+    still at the source -- the crash window at 'quarantine_mid'.
+    """
+    rows = conn.execute(
+        "SELECT filename, quarantine_name FROM cycle_extracts"
+        " WHERE lane_id = ? AND quarantine_name IS NOT NULL ORDER BY id",
+        (lane["lane_id"],),
+    ).fetchall()
+    for filename, quarantine_name in rows:
+        if filename is not None:
+            # A move that reports it cannot finish is one that already ran: its
+            # destination is occupied, so what sits at the source path now is
+            # something else -- the renamed lane directory, or bytes the writer
+            # recreated under a name already detached. Both are the reconcile's
+            # own business below, and replaying the journal onto them would
+            # quarantine the very directory the seal exists to keep.
+            _finish_quarantine_move(workdir, lane, filename, quarantine_name)
+
+
+# ------------------------------------------------------------
+# Sealing: state machine
+# ------------------------------------------------------------
+
+def _begin_sealing(conn: sqlite3.Connection, run_token: str, lane_id: str, join_status: str) -> bool:
+    """Transaction A: open -> sealing.
+
+    Freezes the registered filenames as the lane's expected paths -- from here
+    on they are the ONLY filename authority -- records the reported join
+    status, and revokes the child token. Returns False when another call
+    already made the transition.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        require_run_token(conn, run_token)
+        row = conn.execute(
+            "SELECT seal_state FROM cycle_lanes WHERE lane_id = ?", (lane_id,)
+        ).fetchone()
+        if row is None or row[0] != "open":
+            conn.execute("ROLLBACK")
+            return False
+        expected = [
+            name
+            for (name,) in conn.execute(
+                "SELECT filename FROM cycle_extracts WHERE lane_id = ? AND kind = 'file'"
+                " AND state = 'registered' AND filename IS NOT NULL ORDER BY id",
+                (lane_id,),
+            ).fetchall()
+        ]
+        conn.execute(
+            "UPDATE cycle_lanes SET seal_state = 'sealing', join_status = ?, expected_paths = ?,"
+            " revoked_token_hash = token_hash, token_hash = NULL WHERE lane_id = ?",
+            (join_status, json.dumps(expected), lane_id),
+        )
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+    return True
+
+
+def _pending_extracts(conn: sqlite3.Connection, lane_id: str, expected: list) -> dict:
+    """Registered filename -> row id for the extracts still awaiting a verdict.
+
+    Rows that already reached a terminal state (a replayed quarantine, say)
+    are left alone, so a resumed reconcile never overwrites a decision an
+    earlier pass committed.
+    """
+    rows = conn.execute(
+        "SELECT id, filename FROM cycle_extracts WHERE lane_id = ? AND kind = 'file'"
+        " AND state = 'registered' AND filename IS NOT NULL ORDER BY id",
+        (lane_id,),
+    ).fetchall()
+    return {name: row_id for row_id, name in rows if name in expected}
+
+
+def _read_extract(path: str):
+    """Read one registered extract without following symlinks.
+
+    Returns (data, reason, size_bytes); data is None for every rejected file
+    and reason names the rejection. Validity is exactly: a regular file, not
+    empty, at most MAX_EXTRACT_BYTES, and UTF-8 decodable (spec section 4).
+    """
+    try:
+        descriptor = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
+    except OSError:
+        return None, "unreadable", None
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            return None, "not_a_regular_file", None
+        if info.st_size == 0:
+            return None, "empty", 0
+        if info.st_size > MAX_EXTRACT_BYTES:
+            return None, "oversize", info.st_size
+        chunks = []
+        while True:
+            chunk = os.read(descriptor, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(descriptor)
+
+    data = b"".join(chunks)
+    if len(data) > MAX_EXTRACT_BYTES:
+        return None, "oversize", len(data)
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "not_utf8", len(data)
+    return data, None, len(data)
+
+
+def _remove_snapshotted_source(path: str) -> None:
+    """Drop one source file now that its snapshot is durable. A path that
+    turned into a symlink between validation and here is left behind rather
+    than followed; leftover bytes are inert, a followed symlink would not be.
+    """
+    try:
+        if os.path.islink(path) or not os.path.exists(path):
+            return
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _seal_joined(conn: sqlite3.Connection, lane: dict, workdir: str, sealed: str, expected: list) -> None:
+    """Scan a joined lane rather than trusting its registrations.
+
+    A regular non-symlink file whose exact name is expected is validated and
+    snapshotted; any other artifact is detached to quarantine; a registered
+    name with no file is recorded missing. The snapshots and the
+    sealing -> sealed transition commit together, and only then do the mutable
+    source files go away.
+    """
+    pending = _pending_extracts(conn, lane["lane_id"], expected)
+    snapshots = []
+    present = set()
+
+    if _is_real_dir(sealed):
+        with os.scandir(sealed) as entries:
+            listing = sorted(entries, key=lambda entry: entry.name)
+        for entry in listing:
+            name = entry.name
+            if name in pending and entry.is_file(follow_symlinks=False):
+                present.add(name)
+                data, reason, size = _read_extract(entry.path)
+                if data is None:
+                    # Recorded, then detached: invalid bytes are never
+                    # evidence, and leaving them in the lane directory would
+                    # put them beyond every deletion path the spec defines.
+                    _quarantine_artifact(
+                        conn, lane, workdir, filename=name, reason=reason,
+                        size_bytes=size, row_id=pending[name], state="invalid",
+                    )
+                else:
+                    snapshots.append((pending[name], entry.path, data, size))
+                continue
+            _quarantine_artifact(
+                conn, lane, workdir, filename=name,
+                reason=_artifact_reason(entry), size_bytes=_entry_size(entry),
+            )
+
+    now = now_iso()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for row_id, _, data, size in snapshots:
+            conn.execute(
+                "UPDATE cycle_extracts SET state = 'snapshotted', reason = NULL, size_bytes = ?,"
+                " content_hash = ?, snapshot_z = ? WHERE id = ? AND state = 'registered'",
+                (size, hashlib.sha256(data).hexdigest(), zlib.compress(data), row_id),
+            )
+        for name, row_id in pending.items():
+            if name not in present:
+                conn.execute(
+                    "UPDATE cycle_extracts SET state = 'missing', reason = 'file_absent'"
+                    " WHERE id = ? AND state = 'registered'",
+                    (row_id,),
+                )
+        conn.execute(
+            "UPDATE cycle_lanes SET seal_state = 'sealed', sealed_at = ?"
+            " WHERE lane_id = ? AND seal_state = 'sealing'",
+            (now, lane["lane_id"]),
+        )
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+
+    for _, path, _, _ in snapshots:
+        _remove_snapshotted_source(path)
+
+
+def _seal_unjoined(conn: sqlite3.Connection, lane: dict, sealed: str, expected: list) -> None:
+    """An unjoined lane yields no evidence at all.
+
+    Nothing is read and nothing is snapshotted: every registered extract
+    becomes quarantine metadata, anything else the child left behind is
+    recorded the same way, and the detached directory keeps the bytes until
+    retention cleanup reclaims them (spec section 4).
+    """
+    pending = _pending_extracts(conn, lane["lane_id"], expected)
+    present, strays = {}, []
+    if _is_real_dir(sealed):
+        with os.scandir(sealed) as entries:
+            listing = sorted(entries, key=lambda entry: entry.name)
+        for entry in listing:
+            if entry.name in pending:
+                present[entry.name] = _entry_size(entry)
+            else:
+                strays.append((entry.name, _artifact_reason(entry), _entry_size(entry)))
+
+    now = now_iso()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for name, row_id in pending.items():
+            if name in present:
+                conn.execute(
+                    "UPDATE cycle_extracts SET state = 'quarantined', reason = 'lane_unjoined',"
+                    " size_bytes = ? WHERE id = ? AND state = 'registered'",
+                    (present[name], row_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE cycle_extracts SET state = 'missing', reason = 'file_absent'"
+                    " WHERE id = ? AND state = 'registered'",
+                    (row_id,),
+                )
+        for name, reason, size in strays:
+            conn.execute(
+                "INSERT INTO cycle_extracts (cycle_id, lane_id, kind, handle, filename, state,"
+                " reason, size_bytes, created_at)"
+                " VALUES (?, ?, 'file', NULL, ?, 'quarantined', ?, ?, ?)",
+                (lane["cycle_id"], lane["lane_id"], name, reason, size, now),
+            )
+        conn.execute(
+            "UPDATE cycle_lanes SET seal_state = 'discarded', sealed_at = ?"
+            " WHERE lane_id = ? AND seal_state = 'sealing'",
+            (now, lane["lane_id"]),
+        )
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+
+
+def reconcile_lane(conn: sqlite3.Connection, workdir: str, lane) -> bool:
+    """Drive one sealing lane to a terminal state, idempotently.
+
+    Safe to call any number of times and from anywhere -- ingest-extracts, or
+    token-bearing start-run / finalize-run recovery -- because it reads the
+    lane's own recorded join status and expected paths rather than anything a
+    caller supplies, and never needs the revoked child token.
+
+    The directory reconcile follows spec section 4 exactly: source only means
+    rename, destination only means continue, both means quarantine the
+    unexpected source, neither means every expected file is recorded missing.
+    """
+    if lane is None or lane["seal_state"] != "sealing":
+        return False
+
+    slug, cycle_id, lane_id = lane["slug"], lane["cycle_id"], lane["lane_id"]
+    incoming = incoming_dir(workdir, slug, cycle_id, lane_id)
+    sealed = sealed_dir(workdir, slug, cycle_id, lane_id)
+    _reject_symlinked_path(os.path.dirname(incoming))
+    _reject_symlinked_path(os.path.dirname(sealed))
+    expected = json.loads(lane["expected_paths"] or "[]")
+
+    _complete_pending_quarantines(conn, lane, workdir)
+
+    # Neither lane directory may be a symlink or a plain file: scanning
+    # through one would snapshot bytes the child picked from anywhere on disk.
+    for path, label in ((incoming, "incoming"), (sealed, "sealed")):
+        if os.path.lexists(path) and not _is_real_dir(path):
+            _quarantine_artifact(
+                conn, lane, workdir, filename=f"{label}/{lane_id}", reason="unexpected_artifact"
+            )
+
+    source, destination = _is_real_dir(incoming), _is_real_dir(sealed)
+    if source and not destination:
+        _makedirs_0700(os.path.dirname(sealed))
+        os.rename(incoming, sealed)
+        _fault("seal_after_rename")
+    elif source and destination:
+        _quarantine_artifact(
+            conn, lane, workdir, filename=f"incoming/{lane_id}", reason="unexpected_source_dir"
+        )
+
+    # Snapshotting is the privileged branch, so it takes the positive test:
+    # anything other than an explicitly reported success is treated as an
+    # unjoined lane and yields no evidence.
+    if lane["join_status"] == "joined_success":
+        _seal_joined(conn, lane, workdir, sealed, expected)
+    else:
+        _seal_unjoined(conn, lane, sealed, expected)
+    return True
+
+
+def resume_sealing_lanes(conn: sqlite3.Connection, workdir: str, cycle_id=None) -> int:
+    """Reconcile every lane a crash left in 'sealing'.
+
+    Runs outside any transaction (reconcile_lane manages its own) and takes no
+    token: this is the recovery entry point for ingest-extracts, start-run,
+    and finalize-run alike.
+    """
+    if cycle_id is None:
+        rows = conn.execute(
+            "SELECT lane_id FROM cycle_lanes WHERE seal_state = 'sealing' ORDER BY rowid"
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT lane_id FROM cycle_lanes WHERE cycle_id = ? AND seal_state = 'sealing'"
+            " ORDER BY rowid",
+            (cycle_id,),
+        ).fetchall()
+    return sum(1 for (lane_id,) in rows if reconcile_lane(conn, workdir, _load_lane(conn, lane_id)))
+
+
+# ------------------------------------------------------------
+# ingest-extracts
+# ------------------------------------------------------------
+
+def _parse_lane_status(values) -> dict:
+    requested = {}
+    for raw in values or []:
+        lane_id, separator, join_status = raw.partition("=")
+        if not separator or not LANE_ID_PATTERN.match(lane_id) or join_status not in LANE_JOIN_STATUSES:
+            raise WatchError(
+                f"--lane-status must be <lane-id>=joined_success|unjoined, got {raw!r}",
+                code="invalid_lane_status",
+            )
+        if lane_id in requested:
+            raise WatchError(
+                f"--lane-status given twice for lane {lane_id}", code="invalid_lane_status"
+            )
+        requested[lane_id] = join_status
+    if not requested:
+        raise WatchError("--lane-status is required", code="invalid_lane_status")
+    return requested
+
+
+def _ingest_report(conn: sqlite3.Connection, cycle_id: int) -> dict:
+    """The whole cycle's state, so a repeated call reports the same thing.
+    Snapshot bytes never leave the database.
+    """
+    lanes = {
+        lane_id: seal_state
+        for lane_id, seal_state in conn.execute(
+            "SELECT lane_id, seal_state FROM cycle_lanes WHERE cycle_id = ? ORDER BY rowid",
+            (cycle_id,),
+        ).fetchall()
+    }
+    extracts = [
+        {
+            "handle": handle,
+            "state": state,
+            "reason": reason,
+            "size_bytes": size_bytes,
+            "content_hash": content_hash,
+        }
+        for handle, state, reason, size_bytes, content_hash in conn.execute(
+            "SELECT handle, state, reason, size_bytes, content_hash FROM cycle_extracts"
+            " WHERE cycle_id = ? AND kind = 'file' ORDER BY id",
+            (cycle_id,),
+        ).fetchall()
+    ]
+    quarantined = conn.execute(
+        "SELECT COUNT(*) FROM cycle_extracts WHERE cycle_id = ? AND state = 'quarantined'",
+        (cycle_id,),
+    ).fetchone()[0]
+    return {"lanes": lanes, "extracts": extracts, "quarantined": quarantined}
+
+
+def cmd_ingest_extracts(args: argparse.Namespace) -> dict:
+    """Seal the cycle's lanes against Hermes's per-lane completion status.
+
+    Idempotent by construction: it first resumes anything a crash left
+    mid-seal, then transitions only lanes that are still open, so re-running
+    the exact same command after any failure converges instead of duplicating.
+    """
+    workdir = _resolve_workdir(args.workdir)
+    requested = _parse_lane_status(args.lane_status)
+    conn = open_db(workdir)
+    try:
+        token = args.run_token
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            renew_lease(conn, token)
+            owned = conn.execute(
+                "SELECT id FROM cycles WHERE id = ? AND run_token_hash = ?",
+                (args.cycle, _hash_token(token)),
+            ).fetchone()
+            if owned is None:
+                raise WatchError(
+                    f"cycle {args.cycle} does not belong to this run", code="unknown_cycle"
+                )
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
+
+        resume_sealing_lanes(conn, workdir, args.cycle)
+
+        for lane_id, join_status in requested.items():
+            lane = _load_lane(conn, lane_id)
+            if lane is None or lane["cycle_id"] != args.cycle:
+                raise WatchError(
+                    f"unknown lane for cycle {args.cycle}: {lane_id}", code="unknown_lane"
+                )
+            if lane["seal_state"] != "open":
+                # Already terminal, or just resumed above: the recorded
+                # disposition wins over a repeated request.
+                continue
+            _begin_sealing(conn, token, lane_id, join_status)
+            _fault("seal_after_db_sealing")
+            reconcile_lane(conn, workdir, _load_lane(conn, lane_id))
+
+        return _ingest_report(conn, args.cycle)
+    finally:
+        conn.close()
+
+
+# ------------------------------------------------------------
+# Cycle-artifact cleanup
+# ------------------------------------------------------------
+
+def _path_bytes(path: str) -> int:
+    """On-disk size of one retained unit; a directory counts recursively and
+    symlinks count as themselves (they are never followed).
+    """
+    if not os.path.lexists(path):
+        return 0
+    info = os.lstat(path)
+    if not stat.S_ISDIR(info.st_mode):
+        return info.st_size
+    total = 0
+    for current, directories, files in os.walk(path):
+        for name in directories + files:
+            try:
+                total += os.lstat(os.path.join(current, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def _cleanup_units(conn: sqlite3.Connection, workdir: str) -> list:
+    """Every retained byte unit of a terminal cycle, oldest first.
+
+    Two kinds: an artifact detached under quarantine/, and the whole sealed
+    directory of a discarded lane. Lanes still open or sealing are excluded
+    here and therefore can never be touched. Read-only.
+    """
+    units = []
+    for row_id, quarantine_name, slug, cycle_id, retained_at in conn.execute(
+        "SELECT e.id, e.quarantine_name, t.slug, c.id, COALESCE(l.sealed_at, e.created_at)"
+        " FROM cycle_extracts e"
+        " JOIN cycle_lanes l ON l.lane_id = e.lane_id"
+        " JOIN cycles c ON c.id = e.cycle_id"
+        " JOIN topics t ON t.id = c.topic_id"
+        " WHERE e.quarantine_name IS NOT NULL"
+        f"   AND c.run_status IN ({TERMINAL_RUN_STATUSES_SQL})"
+        "   AND l.seal_state IN ('sealed', 'discarded')"
+    ).fetchall():
+        if not SLUG_PATTERN.match(slug):
+            continue
+        path = os.path.join(quarantine_dir(workdir, slug, cycle_id), quarantine_name)
+        units.append({"row_id": row_id, "path": path, "at": retained_at})
+
+    for lane_id, sealed_at, slug, cycle_id in conn.execute(
+        "SELECT l.lane_id, l.sealed_at, t.slug, c.id FROM cycle_lanes l"
+        " JOIN cycles c ON c.id = l.cycle_id JOIN topics t ON t.id = c.topic_id"
+        " WHERE l.seal_state = 'discarded'"
+        f"   AND c.run_status IN ({TERMINAL_RUN_STATUSES_SQL})"
+    ).fetchall():
+        if not SLUG_PATTERN.match(slug):
+            continue
+        units.append(
+            {
+                "row_id": None,
+                "path": sealed_dir(workdir, slug, cycle_id, lane_id),
+                "at": sealed_at,
+            }
+        )
+
+    units = [unit for unit in units if os.path.lexists(unit["path"])]
+    for unit in units:
+        unit["bytes"] = _path_bytes(unit["path"])
+    units.sort(key=lambda unit: (unit["at"] or "", unit["path"]))
+    return units
+
+
+def _cleanup_plan(units: list, now: str):
+    """Split units into (delete, keep): anything past the age bound or bigger
+    on its own than the whole cap goes immediately, then the oldest survivors
+    are evicted until the workdir total fits under the cap.
+    """
+    expiry = parse_iso(now) - timedelta(days=CLEANUP_MAX_AGE_DAYS)
+    delete, keep = [], []
+    for unit in units:
+        expired = unit["at"] is not None and parse_iso(unit["at"]) < expiry
+        if expired or unit["bytes"] > CLEANUP_MAX_BYTES:
+            delete.append(unit)
+        else:
+            keep.append(unit)
+
+    total = sum(unit["bytes"] for unit in keep)
+    while total > CLEANUP_MAX_BYTES and keep:
+        oldest = keep.pop(0)
+        delete.append(oldest)
+        total -= oldest["bytes"]
+    return delete, keep
+
+
+def _delete_unit(workdir: str, unit: dict) -> bool:
+    """Remove one unit's bytes. Helper-generated paths only: a path that
+    resolves outside the workdir root is refused rather than deleted.
+    """
+    path = unit["path"]
+    if not os.path.lexists(path):
+        return False
+    # For a quarantined symlink the link itself is the unit, so the containment
+    # check looks at where it LIVES, never at what it points to.
+    reference = os.path.dirname(path) if os.path.islink(path) else path
+    if os.path.commonpath([os.path.realpath(reference), workdir]) != workdir:
+        raise WatchError(f"refusing to remove path outside workdir: {path}", code="unsafe_path")
+    if os.path.islink(path) or not os.path.isdir(path):
+        os.remove(path)
+    else:
+        shutil.rmtree(path)
+    return True
+
+
+def cleanup(conn: sqlite3.Connection, workdir: str) -> dict:
+    """Cycle-artifact retention for terminal cycles (spec section 4).
+
+    Quarantined artifacts and discarded-lane directories are kept at most
+    seven days and 50 MiB per workdir, evicted oldest first, with a single
+    over-cap artifact recorded and dropped immediately. Lanes still open or
+    sealing are never touched, and every cycle_extracts row outlives the bytes
+    it describes so the audit trail survives the deletion.
+    """
+    units = _cleanup_units(conn, workdir)
+    delete, keep = _cleanup_plan(units, now_iso())
+    reclaimed = 0
+    for unit in delete:
+        if unit["row_id"] is not None:
+            conn.execute(
+                "UPDATE cycle_extracts SET size_bytes = ? WHERE id = ? AND size_bytes IS NULL",
+                (unit["bytes"], unit["row_id"]),
+            )
+        if _delete_unit(workdir, unit):
+            reclaimed += unit["bytes"]
+    return {
+        "deleted": len(delete),
+        "bytes_reclaimed": reclaimed,
+        "retained_bytes": sum(unit["bytes"] for unit in keep),
+    }
+
+
+def pending_cleanup(conn: sqlite3.Connection, workdir: str) -> dict:
+    """What cleanup() would reclaim right now, without reclaiming any of it."""
+    units = _cleanup_units(conn, workdir)
+    delete, _ = _cleanup_plan(units, now_iso())
+    return {
+        "artifacts": len(units),
+        "bytes": sum(unit["bytes"] for unit in units),
+        "reclaimable_artifacts": len(delete),
+        "reclaimable_bytes": sum(unit["bytes"] for unit in delete),
+    }
+
 
 # ============================================================
 # Candidate / apply (added by a later task)
@@ -1473,6 +2358,22 @@ def check_cron_watchdog(timeout_s: int):
         f"Set {CRON_WATCHDOG_ENV_VAR}=0 or at least {timeout_s} for the service that runs "
         f"the cron job, or lower the child timeout. No research ran and no state changed."
     )
+
+
+def cmd_status(args: argparse.Namespace) -> dict:
+    """Read-only view of what the workdir is holding.
+
+    Phase 1 fills this in across two tasks: the cleanup half is here, and it
+    only ever REPORTS what retention would reclaim -- performing it is
+    reserved for the token-bearing commands (spec section 4). Topics, lease,
+    cron registration, and the last outcome pair arrive with the cron task.
+    """
+    workdir = _resolve_workdir(args.workdir)
+    conn = open_db(workdir)
+    try:
+        return {"pending_cleanup": pending_cleanup(conn, workdir)}
+    finally:
+        conn.close()
 
 
 # ============================================================
@@ -1520,9 +2421,22 @@ def _build_parser() -> argparse.ArgumentParser:
     p_topic.add_argument("--confirmed", action="store_true")
     p_topic.add_argument("--commit", action="store_true")
 
+    p_register = subparsers.add_parser("register-extract")
+    p_register.add_argument("--workdir", default=DEFAULT_WORKDIR)
+    p_register.add_argument("--lane-token", default=None)
+    p_register.add_argument("--url", default=None)
+
+    p_ingest = subparsers.add_parser("ingest-extracts")
+    p_ingest.add_argument("--workdir", default=DEFAULT_WORKDIR)
+    p_ingest.add_argument("--run-token", required=True)
+    p_ingest.add_argument("--cycle", type=int, required=True)
+    p_ingest.add_argument("--lane-status", action="append", default=None)
+
+    p_status = subparsers.add_parser("status")
+    p_status.add_argument("--workdir", default=DEFAULT_WORKDIR)
+
     # Later tasks add subparsers here: cron, delivery-preflight,
-    # register-extract, ingest-extracts, candidate-context, apply-cycle,
-    # status. Unknown commands stay a usage error.
+    # candidate-context, apply-cycle. Unknown commands stay a usage error.
 
     return parser
 
@@ -1532,6 +2446,9 @@ _COMMANDS = {
     "start-run": cmd_start_run,
     "finalize-run": cmd_finalize_run,
     "topic": cmd_topic,
+    "register-extract": cmd_register_extract,
+    "ingest-extracts": cmd_ingest_extracts,
+    "status": cmd_status,
 }
 
 
