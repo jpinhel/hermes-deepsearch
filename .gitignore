@@ -6,3 +6,5 @@ docs/design-spec.md
 docs/watch-mode-spec.md
 docs/VALIDATION.fr.md
 docs/superpowers/
+__pycache__/
+*.pyc
