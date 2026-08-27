@@ -1119,12 +1119,16 @@ def _write_digest(conn: sqlite3.Connection, workdir: str, run_id: str, cycle_id:
     the agent returns verbatim as its response in report mode.
     """
     rows = conn.execute(
-        "SELECT display_label, summary_line FROM cycle_findings"
+        "SELECT display_label, summary_line, citations FROM cycle_findings"
         f" WHERE cycle_id = ? AND belief_effect IN ({REPORTABLE_EFFECTS_SQL}) ORDER BY id",
         (cycle_id,),
     ).fetchall()
+    topic_id = conn.execute("SELECT topic_id FROM cycles WHERE id = ?", (cycle_id,)).fetchone()[0]
+    numbers = _citation_numbers(conn, topic_id)
     if rows:
-        body = "\n".join(f"- [{label}] {line}" for label, line in rows)
+        body = "\n".join(
+            _finding_line(label, line, citations, numbers) for label, line, citations in rows
+        )
     else:
         body = "No reportable findings."
     content = f"# Watch digest {run_id}\n\nGenerated {timestamp}\n\n{body}\n".encode("utf-8")
@@ -2248,8 +2252,13 @@ def _ingest_report(conn: sqlite3.Connection, cycle_id: int) -> dict:
             (cycle_id,),
         ).fetchall()
     ]
+    # kind = 'file' only: apply-cycle records uncitable CANDIDATES as
+    # quarantined rows too, and they are reported separately (trace.json's
+    # quarantined_candidates). Counting both would inflate this number on any
+    # report rendered after apply.
     quarantined = conn.execute(
-        "SELECT COUNT(*) FROM cycle_extracts WHERE cycle_id = ? AND state = 'quarantined'",
+        "SELECT COUNT(*) FROM cycle_extracts"
+        " WHERE cycle_id = ? AND kind = 'file' AND state = 'quarantined'",
         (cycle_id,),
     ).fetchone()[0]
     return {"lanes": lanes, "extracts": extracts, "quarantined": quarantined}
@@ -2535,6 +2544,13 @@ DISPLAY_LABELS = {
 
 _HEALTH_RANK = {"complete": 0, "partial": 1, "failed": 2}
 
+# Citations are the helper's to render, never the child's to type: the child
+# has no way to know a source's topic-local citation number, and a hand-typed
+# [n] would drift from sources.md the moment numbering changed. apply-cycle
+# refuses the whole file on sight of one and renders the marks itself from
+# cycle_findings.citations.
+_SUMMARY_CITATION = re.compile(r"\[\d+\]")
+
 _WORD = re.compile(r"\w+", re.UNICODE)
 
 
@@ -2543,6 +2559,31 @@ def _worst_health(left: str, right: str) -> str:
     the lanes actually did can push it down but never up.
     """
     return left if _HEALTH_RANK[left] >= _HEALTH_RANK[right] else right
+
+
+def _citation_numbers(conn: sqlite3.Connection, topic_id: int) -> dict:
+    """source id -> the topic-local citation number sources.md prints."""
+    return {
+        source_id: number
+        for source_id, number in conn.execute(
+            "SELECT id, citation_number FROM sources WHERE topic_id = ?", (topic_id,)
+        ).fetchall()
+    }
+
+
+def _finding_line(label: str, summary_line: str, citations: str, numbers: dict) -> str:
+    """One digest/delta line, with its citation marks appended by the helper.
+
+    cycle_findings.citations holds source ids; the marks are their citation
+    numbers, so a line reads '- [discovered] X costs 10 [1][3]' and every [n]
+    resolves against sources.md.
+    """
+    marks = "".join(
+        f"[{numbers[source_id]}]"
+        for source_id in json.loads(citations)
+        if source_id in numbers
+    )
+    return f"- [{label}] {summary_line}{' ' + marks if marks else ''}"
 
 
 def _tokens(text: str) -> set:
@@ -2602,7 +2643,10 @@ def rank_facts(conn: sqlite3.Connection, topic_id: int, text: str):
             "id": row[0], "proposition": row[1], "text": row[2], "scope": row[3],
             "status": row[4], "effective_from": row[5], "effective_to": row[6],
         }
-        cost = estimate_tokens(json.dumps(entry, sort_keys=True))
+        # ensure_ascii=False: the reply is UTF-8 JSON, so \uXXXX escapes would
+        # charge an accented fact about three times its real cost and starve
+        # non-English topics of context (spec section 10).
+        cost = estimate_tokens(json.dumps(entry, sort_keys=True, ensure_ascii=False))
         if len(facts) >= CANDIDATE_CONTEXT_MAX_FACTS or spent + cost > CANDIDATE_CONTEXT_TOKENS:
             truncated = True
             break
@@ -2848,6 +2892,15 @@ def _validate_candidate(conn: sqlite3.Connection, topic_id: int, entry, seen: se
                 code="unexpected_existing_fact",
             )
 
+    summary_line = _require_text(entry.get("summary_line"), "summary_line")
+    if _SUMMARY_CITATION.search(summary_line):
+        raise WatchError(
+            f"summary_line of candidate {candidate_id} contains a [n] citation mark;"
+            " write the line without citations, the helper renders them from the"
+            " sources it committed",
+            code="summary_line_has_citation",
+        )
+
     return {
         "candidate_id": candidate_id,
         "handle": handle,
@@ -2858,7 +2911,7 @@ def _validate_candidate(conn: sqlite3.Connection, topic_id: int, entry, seen: se
         "evidence_quote": quote,
         "fact": fact,
         "existing_fact_id": existing_fact_id,
-        "summary_line": _require_text(entry.get("summary_line"), "summary_line"),
+        "summary_line": summary_line,
     }
 
 
@@ -3029,11 +3082,14 @@ def _upsert_source(conn: sqlite3.Connection, topic_id: int, extract: dict, entry
 
 def _commit_new_fact(
     conn: sqlite3.Connection, cycle_id: int, topic_id: int, entry: dict, extract: dict, now: str
-) -> None:
+) -> list:
     """One new fact, its source, its immutable evidence relation, and the
     digest row that makes it reportable.
+
+    Returns the citation numbers the finding will render, so apply-cycle can
+    tell the parent which [n] its candidate earned.
     """
-    source_id, _ = _upsert_source(conn, topic_id, extract, entry, now)
+    source_id, citation_number = _upsert_source(conn, topic_id, extract, entry, now)
     fact = entry["fact"]
     fact_id = conn.execute(
         "INSERT INTO facts (topic_id, proposition, text, scope, status, observed_at, published_at,"
@@ -3058,6 +3114,7 @@ def _commit_new_fact(
             fact_id, json.dumps([source_id]), entry["summary_line"],
         ),
     )
+    return [citation_number]
 
 
 def _cycle_outcome(
@@ -3112,6 +3169,7 @@ def _commit_cycle(conn: sqlite3.Connection, cycle: dict, topic_id: int, plan: di
     lane_id = _cycle_lane_id(conn, cycle["id"])
     findings = quarantined = 0
     inconclusive = False
+    citations = {}
 
     for entry in plan["candidates"]:
         extract, reason = _cited_extract(conn, cycle["id"], entry["handle"])
@@ -3122,7 +3180,9 @@ def _commit_cycle(conn: sqlite3.Connection, cycle: dict, topic_id: int, plan: di
 
         effect = entry["belief_effect"]
         if effect == "new_fact":
-            _commit_new_fact(conn, cycle["id"], topic_id, entry, extract, now)
+            citations[entry["candidate_id"]] = _commit_new_fact(
+                conn, cycle["id"], topic_id, entry, extract, now
+            )
             findings += 1
         elif effect == "confirmation":
             # A confirmation supports an existing scoped fact without changing
@@ -3152,7 +3212,8 @@ def _commit_cycle(conn: sqlite3.Connection, cycle: dict, topic_id: int, plan: di
         (health, outcome, json.dumps(flags), cycle["id"]),
     )
     return {
-        "status": "applied", "findings": findings, "health": health, "research_outcome": outcome
+        "status": "applied", "findings": findings, "health": health,
+        "research_outcome": outcome, "citations": citations,
     }
 
 
@@ -3244,6 +3305,16 @@ def cmd_apply_cycle(args: argparse.Namespace) -> dict:
 DOSSIER_MAX_FACTS = 200
 HISTORY_MAX_FACTS = 200
 
+# The views whose revision headers decide freshness, in the order
+# render_topic writes them: dossier.md is last, so it is the commit marker of
+# a render rather than its first casualty.
+TOPIC_VIEWS = ("sources.md", "facts-history.md", "dossier.md")
+
+# A rendered trace is bounded by the cycle's extract and candidate caps; a
+# file past this cap is not one we wrote, so it reads as stale and is
+# regenerated rather than parsed.
+MAX_TRACE_READ_BYTES = 1 << 20
+
 _REVISION_HEADER = re.compile(r"^<!-- revision: (\d+) -->")
 
 
@@ -3252,14 +3323,39 @@ def _revision_header(revision: int) -> str:
 
 
 def _write_view(path: str, content: str) -> None:
-    """Write one rendered view: private, truncating, never through a symlink."""
-    _makedirs_0700(os.path.dirname(path))
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_NOFOLLOW, FILE_MODE)
+    """Write one rendered view atomically: private, whole, never through a
+    symlink.
+
+    The bytes land in a sibling temp file that is written to the end (os.write
+    is allowed to be short), fsynced, and only then renamed over the target.
+    A reader therefore sees the previous complete view or the new complete
+    one -- never a torn file, and never a view a concurrent `status` render
+    interleaved with an apply-cycle render.
+    """
+    directory = os.path.dirname(path)
+    _makedirs_0700(directory)
+    payload = content.encode("utf-8")
+    temp = os.path.join(directory, f".{os.path.basename(path)}.{secrets.token_hex(8)}.tmp")
+    descriptor = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, FILE_MODE)
     try:
-        os.write(descriptor, content.encode("utf-8"))
-    finally:
-        os.close(descriptor)
-    os.chmod(path, FILE_MODE)
+        try:
+            written = 0
+            while written < len(payload):
+                chunk = os.write(descriptor, payload[written:])
+                if not chunk:
+                    raise OSError(errno.EIO, f"wrote no bytes to {temp}")
+                written += chunk
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        os.chmod(temp, FILE_MODE)
+        os.rename(temp, path)
+    except BaseException:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
 
 
 def _view_revision(path: str):
@@ -3278,6 +3374,29 @@ def _view_revision(path: str):
         os.close(descriptor)
     match = _REVISION_HEADER.match(head.decode("utf-8", "ignore"))
     return int(match.group(1)) if match else None
+
+
+def _trace_revision(path: str):
+    """The revision trace.json claims, or None when it is absent, unreadable,
+    oversized, or not the JSON object we render.
+    """
+    try:
+        descriptor = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        handle = os.fdopen(descriptor, "rb")
+    except OSError:
+        os.close(descriptor)
+        return None
+    try:
+        body = json.loads(handle.read(MAX_TRACE_READ_BYTES).decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    finally:
+        handle.close()
+    revision = body.get("revision") if isinstance(body, dict) else None
+    return revision if isinstance(revision, int) and not isinstance(revision, bool) else None
 
 
 def _fact_citations(conn: sqlite3.Connection, topic_id: int) -> dict:
@@ -3361,21 +3480,27 @@ def _render_history(conn: sqlite3.Connection, topic_id: int, revision: int) -> s
     return "\n".join(lines) + "\n"
 
 
-def _render_delta(conn: sqlite3.Connection, cycle_id: int, revision: int) -> str:
+def _render_delta(
+    conn: sqlite3.Connection, topic_id: int, cycle_id: int, revision: int
+) -> str:
     rows = conn.execute(
-        "SELECT display_label, summary_line FROM cycle_findings WHERE cycle_id = ? ORDER BY id",
+        "SELECT display_label, summary_line, citations FROM cycle_findings"
+        " WHERE cycle_id = ? ORDER BY id",
         (cycle_id,),
     ).fetchall()
+    numbers = _citation_numbers(conn, topic_id)
     lines = [_revision_header(revision), "", f"# Cycle {cycle_id} delta", ""]
     if not rows:
         lines.append("No reportable findings committed by this cycle.")
-    lines += [f"- [{label}] {line}" for label, line in rows]
+    lines += [_finding_line(label, line, citations, numbers) for label, line, citations in rows]
     return "\n".join(lines) + "\n"
 
 
 def _render_trace(conn: sqlite3.Connection, cycle_id: int, revision: int) -> str:
+    # run_status is deliberately absent: finalize-run flips it without bumping
+    # summary_revision, so a trace carrying it would go stale undetectably.
     row = conn.execute(
-        "SELECT topic_id, run_id, run_status, health, research_outcome, applied, budget_flags"
+        "SELECT topic_id, run_id, health, research_outcome, applied, budget_flags"
         " FROM cycles WHERE id = ?",
         (cycle_id,),
     ).fetchone()
@@ -3393,11 +3518,10 @@ def _render_trace(conn: sqlite3.Connection, cycle_id: int, revision: int) -> str
         "cycle_id": cycle_id,
         "topic_id": row[0],
         "run_id": row[1],
-        "run_status": row[2],
-        "health": row[3],
-        "research_outcome": row[4],
-        "applied": bool(row[5]),
-        "budget_flags": json.loads(row[6]),
+        "health": row[2],
+        "research_outcome": row[3],
+        "applied": bool(row[4]),
+        "budget_flags": json.loads(row[5]),
         "lanes": report["lanes"],
         "extracts": report["extracts"],
         "quarantined": report["quarantined"],
@@ -3420,25 +3544,56 @@ def render_topic(conn: sqlite3.Connection, workdir: str, topic_id: int, cycle_id
     slug, question, summary, revision = row
     directory = _topic_dir(workdir, slug)
 
-    _write_view(
-        os.path.join(directory, "dossier.md"),
-        _render_dossier(conn, topic_id, question, summary, revision),
-    )
+    # dossier.md last, on purpose: it is the view every [n] citation points
+    # out of, so it may not claim a revision before sources.md can resolve
+    # those citations. A render that dies halfway therefore leaves a dossier
+    # that is visibly behind, and the next command regenerates the set.
     _write_view(os.path.join(directory, "sources.md"), _render_sources(conn, topic_id, revision))
     _write_view(
         os.path.join(directory, "facts-history.md"), _render_history(conn, topic_id, revision)
     )
     if cycle_id is not None:
         cycle_root = cycle_dir(workdir, slug, cycle_id)
-        _write_view(os.path.join(cycle_root, "delta.md"), _render_delta(conn, cycle_id, revision))
+        _write_view(
+            os.path.join(cycle_root, "delta.md"),
+            _render_delta(conn, topic_id, cycle_id, revision),
+        )
         _write_view(
             os.path.join(cycle_root, "trace.json"), _render_trace(conn, cycle_id, revision)
         )
+    _write_view(
+        os.path.join(directory, "dossier.md"),
+        _render_dossier(conn, topic_id, question, summary, revision),
+    )
+
+
+def _views_are_stale(workdir: str, slug: str, revision: int, cycle_id) -> bool:
+    """True when ANY view of the set is not at the committed revision.
+
+    Every view is a witness, not just dossier.md: a render that failed partway
+    leaves the rest of the set behind, and a set where sources.md is one
+    revision old renders [n] marks that resolve to the wrong source -- or to
+    nothing. A file that is absent, unreadable, or headerless reads as stale.
+    When a cycle is named, its delta.md and trace.json join the set, so cycle
+    views a failed render never wrote are regenerated too.
+    """
+    directory = _topic_dir(workdir, slug)
+    if any(
+        _view_revision(os.path.join(directory, name)) != revision for name in TOPIC_VIEWS
+    ):
+        return True
+    if cycle_id is None:
+        return False
+    cycle_root = cycle_dir(workdir, slug, cycle_id)
+    return (
+        _view_revision(os.path.join(cycle_root, "delta.md")) != revision
+        or _trace_revision(os.path.join(cycle_root, "trace.json")) != revision
+    )
 
 
 def ensure_views_fresh(conn: sqlite3.Connection, workdir: str, topic_id: int, cycle_id=None) -> dict:
     """Regenerate a topic's views when they no longer carry the committed
-    revision (spec section 2). Cheap: one header read decides.
+    revision (spec section 2). Cheap: a header read per view decides.
 
     Best effort by design -- a command that merely happens to return a view
     path must not fail because rendering could not write.
@@ -3452,7 +3607,7 @@ def ensure_views_fresh(conn: sqlite3.Connection, workdir: str, topic_id: int, cy
     dossier = os.path.join(_topic_dir(workdir, slug), "dossier.md")
 
     render = "ok"
-    if _view_revision(dossier) != revision:
+    if _views_are_stale(workdir, slug, revision, cycle_id):
         try:
             render_topic(conn, workdir, topic_id, cycle_id)
         except (OSError, sqlite3.Error):

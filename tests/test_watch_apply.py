@@ -84,7 +84,9 @@ def candidate(**overrides):
             "effective_to": None,
         },
         "existing_fact_id": None,
-        "summary_line": "X costs 10 [1]",
+        # No [n]: citations are the helper's to render (apply-cycle refuses a
+        # summary_line that types one).
+        "summary_line": "X costs 10",
     }
     base.update(overrides)
     return base
@@ -264,6 +266,31 @@ class TestCandidateContext(unittest.TestCase):
             )
             self.assertLessEqual(spent, watch_state.CANDIDATE_CONTEXT_TOKENS)
 
+    def test_accented_facts_are_charged_their_utf8_size(self):
+        """The reply is UTF-8 JSON, so an accented fact costs what it weighs.
+
+        Charged as \\uXXXX escapes, one of these facts alone eats 2,041 of the
+        2,500-token cap and the second one is dropped -- a phantom over-budget
+        that only ever fires on non-English topics.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            wd, begun, _ = pipeline(tmp)
+            for _ in range(2):
+                add_fact(wd, begun["topic_id"], "prix", "\u00e9" * 1000)
+
+            code, out = context(wd, begun["run_token"], begun["cycle_id"], "prix")
+            self.assertEqual(code, 0, out)
+            self.assertEqual(len(out["facts"]), 2)
+            self.assertFalse(out["truncated"])
+
+            escaped = sum(
+                watch_state.estimate_tokens(
+                    json.dumps(fact, sort_keys=True, ensure_ascii=True)
+                )
+                for fact in out["facts"]
+            )
+            self.assertGreater(escaped, watch_state.CANDIDATE_CONTEXT_TOKENS)
+
     def test_stdin_carries_the_candidate_text(self):
         with tempfile.TemporaryDirectory() as tmp:
             wd, begun, _ = pipeline(tmp)
@@ -384,6 +411,15 @@ class TestApplyValidation(unittest.TestCase):
             )
             self.refuse(wd, begun, "invalid_candidate", candidates=[candidate(candidate_id=7)])
             self.refuse(wd, begun, "invalid_candidate", candidates=[candidate(summary_line="")])
+            # Citations belong to the helper: a typed [n] refuses the whole file.
+            self.refuse(
+                wd, begun, "summary_line_has_citation",
+                candidates=[candidate(summary_line="X costs 10 [1]")],
+            )
+            self.refuse(
+                wd, begun, "summary_line_has_citation",
+                candidates=[candidate(), candidate(candidate_id="c2", summary_line="see [12]")],
+            )
             self.refuse(wd, begun, "invalid_source_event", candidates=[candidate(source_event="new")])
             self.refuse(wd, begun, "invalid_belief_effect", candidates=[candidate(belief_effect="x")])
             self.refuse(
@@ -508,7 +544,7 @@ class TestApplyEffects(unittest.TestCase):
             )[0]
             self.assertEqual(finding[:4], ("new_source", "new_fact", "discovered", fact[0]))
             self.assertEqual(json.loads(finding[4]), [source[0]])
-            self.assertEqual(finding[5], "X costs 10 [1]")
+            self.assertEqual(finding[5], "X costs 10")
 
             self.assertEqual(
                 db_query(wd, "SELECT summary, summary_revision FROM topics")[0],
@@ -620,7 +656,7 @@ class TestApplyEffects(unittest.TestCase):
                 candidate(
                     candidate_id="c2",
                     fact=dict(fact, proposition="stock of X", text="X is in stock"),
-                    summary_line="X is in stock [1]",
+                    summary_line="X is in stock",
                 ),
             ])
             code, out = apply_cycle(wd, begun["run_token"], begun["cycle_id"])
@@ -630,6 +666,48 @@ class TestApplyEffects(unittest.TestCase):
                 db_query(wd, "SELECT id, citation_number FROM sources"), [(1, 1)]
             )
             self.assertEqual(db_query(wd, "SELECT COUNT(*) FROM fact_sources")[0][0], 2)
+
+    def test_two_sources_cite_distinct_numbers_in_delta_and_digest(self):
+        """The helper owns [n] end to end: apply stores source ids, delta.md
+        and digest.md render the numbers, and sources.md resolves them.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            urls = ("https://example.com/a", "https://example.com/b")
+            wd, begun, handles = pipeline(
+                tmp, urls=urls, bodies={urls[0]: BODY, urls[1]: OTHER_BODY}
+            )
+            fact = candidate()["fact"]
+            write_decisions(wd, begun, [
+                candidate(),
+                candidate(
+                    candidate_id="c2", handle=handles[urls[1]], url=urls[1], title="Example B",
+                    fact=dict(fact, proposition="stock of X", text="X is in stock"),
+                    summary_line="X is in stock",
+                ),
+            ])
+            code, out = apply_cycle(wd, begun["run_token"], begun["cycle_id"])
+            self.assertEqual(code, 0, out)
+            self.assertEqual(out["citations"], {"c1": [1], "c2": [2]})
+
+            delta = read_text(cycle_view(wd, begun["cycle_id"], "delta.md"))
+            self.assertIn("- [discovered] X costs 10 [1]", delta)
+            self.assertIn("- [discovered] X is in stock [2]", delta)
+
+            sources_md = read_text(view(wd, "sources.md"))
+            self.assertIn("[1] Example A - https://example.com/a", sources_md)
+            self.assertIn("[2] Example B - https://example.com/b", sources_md)
+
+            code, out = run_cli(
+                "topic", "--workdir", wd, "--action", "activate",
+                "--run-token", begun["run_token"], "--topic", str(begun["topic_id"]),
+            )
+            self.assertEqual(code, 0, out)
+            code, final = run_cli("finalize-run", "--workdir", wd, "--run-token", begun["run_token"])
+            self.assertEqual(code, 0, final)
+            digest = read_text(final["digest_path"])
+            self.assertIn("- [discovered] X costs 10 [1]", digest)
+            self.assertIn("- [discovered] X is in stock [2]", digest)
+            self.assertIn("- [discovered] X costs 10 [1]", final["response_text"])
 
     def test_second_cycle_reuses_the_source_and_never_overwrites_its_baseline(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -668,7 +746,7 @@ class TestApplyEffects(unittest.TestCase):
             write_decisions(wd, second_begun, [candidate(
                 source_event="content_change",
                 fact=dict(fact, proposition="price of Y", text="Y costs 20"),
-                summary_line="Y costs 20 [1]",
+                summary_line="Y costs 20",
             )])
             code, out = apply_cycle(wd, second["run_token"], second["cycle_id"])
             self.assertEqual(code, 0, out)
@@ -850,6 +928,101 @@ class TestApplyAtomicity(unittest.TestCase):
             self.assertEqual(code, 0, out)
             self.assertTrue(read_text(view(wd, "dossier.md")).startswith("<!-- revision: 1 -->"))
 
+    def test_a_partial_render_heals_every_view(self):
+        """The second view write dies, so sources.md is at the new revision
+        and everything after it is not. dossier.md is written LAST precisely
+        so it can never claim a revision its siblings cannot back.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            wd, begun, _ = pipeline(tmp)
+            write_decisions(wd, begun, [candidate()])
+            real_write_view = watch_state._write_view
+            calls = []
+
+            def flaky(path, content):
+                calls.append(path)
+                if len(calls) == 2:
+                    raise OSError("no space")
+                return real_write_view(path, content)
+
+            with mock.patch.object(watch_state, "_write_view", side_effect=flaky):
+                code, out = apply_cycle(wd, begun["run_token"], begun["cycle_id"])
+            self.assertEqual(code, 0, out)
+            self.assertEqual((out["status"], out["render"]), ("applied", "stale"))
+            self.assertTrue(read_text(view(wd, "sources.md")).startswith("<!-- revision: 1 -->"))
+            self.assertFalse(os.path.exists(view(wd, "dossier.md")))
+
+            code, out = status(wd)
+            self.assertEqual(code, 0, out)
+            for name in ("sources.md", "facts-history.md", "dossier.md"):
+                self.assertTrue(
+                    read_text(view(wd, name)).startswith("<!-- revision: 1 -->"), name
+                )
+            self.assertIn("https://example.com/a", read_text(view(wd, "sources.md")))
+
+            # status knows no cycle; the replayed apply owns the cycle views.
+            code, out = apply_cycle(wd, begun["run_token"], begun["cycle_id"])
+            self.assertEqual((code, out["status"], out["render"]), (0, "noop", "ok"))
+            self.assertIn(
+                "[discovered] X costs 10 [1]",
+                read_text(cycle_view(wd, begun["cycle_id"], "delta.md")),
+            )
+            trace = json.loads(read_text(cycle_view(wd, begun["cycle_id"], "trace.json")))
+            self.assertEqual(trace["revision"], 1)
+
+    def test_a_total_render_failure_heals_delta_and_trace_on_the_replayed_apply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wd, begun, _ = pipeline(tmp)
+            write_decisions(wd, begun, [candidate()])
+            with mock.patch.object(watch_state, "_write_view", side_effect=OSError("no space")):
+                code, out = apply_cycle(wd, begun["run_token"], begun["cycle_id"])
+            self.assertEqual((code, out["render"]), (0, "stale"))
+
+            delta = cycle_view(wd, begun["cycle_id"], "delta.md")
+            trace = cycle_view(wd, begun["cycle_id"], "trace.json")
+            self.assertEqual(status(wd)[0], 0)
+            # status refreshed the topic views and left the cycle views owed.
+            self.assertTrue(read_text(view(wd, "dossier.md")).startswith("<!-- revision: 1 -->"))
+            self.assertFalse(os.path.exists(delta))
+            self.assertFalse(os.path.exists(trace))
+
+            code, out = apply_cycle(wd, begun["run_token"], begun["cycle_id"])
+            self.assertEqual((code, out["status"], out["render"]), (0, "noop", "ok"))
+            self.assertIn("[discovered] X costs 10 [1]", read_text(delta))
+            self.assertEqual(json.loads(read_text(trace))["revision"], 1)
+
+    def test_short_writes_still_produce_complete_views(self):
+        """os.write is allowed to write less than it was handed; a view that
+        stopped at the first short write would be a torn file claiming a
+        revision it does not hold.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            wd, begun, _ = pipeline(tmp)
+            write_decisions(wd, begun, [candidate()])
+            real_write = os.write
+
+            def short_write(descriptor, data):
+                return real_write(descriptor, data[:7])
+
+            with mock.patch("watch_state.os.write", side_effect=short_write):
+                code, out = apply_cycle(wd, begun["run_token"], begun["cycle_id"])
+            self.assertEqual(code, 0, out)
+            self.assertEqual(out["render"], "ok")
+
+            dossier = read_text(view(wd, "dossier.md"))
+            self.assertTrue(dossier.startswith("<!-- revision: 1 -->"))
+            self.assertIn("X costs 10", dossier)
+            self.assertTrue(dossier.endswith("\n"))
+            self.assertIn("[1] Example A", read_text(view(wd, "sources.md")))
+            self.assertEqual(
+                json.loads(read_text(cycle_view(wd, begun["cycle_id"], "trace.json")))["revision"],
+                1,
+            )
+            # No temp file survives a successful rename.
+            self.assertEqual(
+                [name for name in os.listdir(topic_dir(wd)) if name.endswith(".tmp")], []
+            )
+
 
 # ------------------------------------------------------------------
 # Rendering
@@ -884,6 +1057,80 @@ class TestRender(unittest.TestCase):
             self.assertEqual(list(body["lanes"].values()), ["sealed"])
             self.assertEqual([e["state"] for e in body["extracts"]], ["snapshotted"])
             self.assertIn("budget_flags", body)
+
+    def test_trace_counts_quarantined_files_and_lists_candidates_apart(self):
+        """quarantined is about extracted FILES. An uncitable candidate is a
+        quarantine row too, and counting it here would double-report it
+        against quarantined_candidates.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            wd, begun, _ = pipeline(tmp, seal=False)
+            stray = os.path.join(
+                watch_state.incoming_dir(
+                    wd, SLUG, begun["cycle_id"], begun["lane"]["lane_id"]
+                ),
+                "stray.md",
+            )
+            write_file(stray, b"bytes nobody registered")
+            code, out = ingest(
+                wd, begun["run_token"], begun["cycle_id"],
+                f"{begun['lane']['lane_id']}=joined_success",
+            )
+            self.assertEqual(code, 0, out)
+            self.assertEqual(out["quarantined"], 1)
+
+            write_decisions(wd, begun, [
+                candidate(),
+                candidate(candidate_id="c2", handle="x9", summary_line="cites nothing"),
+            ])
+            code, out = apply_cycle(wd, begun["run_token"], begun["cycle_id"])
+            self.assertEqual(code, 0, out)
+            self.assertEqual(
+                db_query(
+                    wd, "SELECT COUNT(*) FROM cycle_extracts WHERE state = 'quarantined'"
+                )[0][0],
+                2,
+            )
+
+            trace = json.loads(read_text(cycle_view(wd, begun["cycle_id"], "trace.json")))
+            self.assertEqual(trace["quarantined"], 1)
+            self.assertEqual(
+                trace["quarantined_candidates"],
+                [{"candidate_id": "c2", "handle": "x9", "reason": "unknown_handle"}],
+            )
+
+    def test_trace_omits_run_status(self):
+        """finalize-run flips run_status without bumping summary_revision, so
+        a trace carrying it would go stale with nothing to detect it.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            wd, begun = self.applied(tmp)
+            trace = json.loads(read_text(cycle_view(wd, begun["cycle_id"], "trace.json")))
+            self.assertNotIn("run_status", trace)
+            self.assertEqual(
+                sorted(trace),
+                [
+                    "applied", "budget_flags", "cycle_id", "extracts", "health", "lanes",
+                    "quarantined", "quarantined_candidates", "research_outcome", "revision",
+                    "run_id", "topic_id",
+                ],
+            )
+
+    def test_a_stale_sibling_alone_regenerates_the_set(self):
+        """dossier.md is not the only witness: its [n] marks resolve against
+        sources.md, so a sources.md left a revision behind is a stale view
+        even when the dossier is current.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            wd, _ = self.applied(tmp)
+            with open(view(wd, "sources.md"), "w", encoding="utf-8") as handle:
+                handle.write("<!-- revision: 0 -->\nlost\n")
+
+            code, out = status(wd)
+            self.assertEqual(code, 0, out)
+            sources_md = read_text(view(wd, "sources.md"))
+            self.assertTrue(sources_md.startswith("<!-- revision: 1 -->"))
+            self.assertIn("[1] Example A - https://example.com/a", sources_md)
 
     def test_delta_renders_this_cycles_findings(self):
         with tempfile.TemporaryDirectory() as tmp:
