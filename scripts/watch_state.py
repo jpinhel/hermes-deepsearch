@@ -427,29 +427,64 @@ def _remove_db_files(workdir: str) -> None:
             os.remove(candidate)
 
 
+# Well-known OS-managed base symlinks. These exist on every install of the
+# OS itself, not because of anything a caller's --workdir choice introduces,
+# so they aren't a Watch mode security concern. Every OTHER symlink, at any
+# depth, is rejected -- including a symlinked ancestor above an otherwise
+# real, already-existing directory: a pre-existing non-symlink directory is
+# not, on its own, proof that nothing above it is a symlink.
+_ALLOWED_BASE_SYMLINKS = {
+    "Darwin": {"/etc", "/tmp", "/var"},
+    "Linux": set(),
+}
+
+
 def _reject_symlinked_path(path: str) -> None:
-    """Reject if path itself, or the nearest pre-existing ancestor directory
-    on the way up from it, is a symlink.
+    """Reject if any component of path, walking from the leaf all the way
+    up to the filesystem root, is a symlink -- except the hardcoded
+    OS-managed allowlist above.
 
     Checked against the raw (unresolved) absolute path -- callers must call
     this BEFORE resolving with os.path.realpath(), which would silently
-    follow the very symlinks this is meant to catch. Non-existing
-    intermediate components (the directories init is about to create)
-    cannot themselves be symlinks and are skipped; the walk stops at the
-    first pre-existing ancestor, so OS-managed symlinks further up the tree
-    (e.g. macOS's /var -> /private/var, outside the caller-specified path)
-    are out of scope -- only symlinks within the given path are rejected.
+    follow the very symlinks this is meant to catch.
     """
+    allowed = _ALLOWED_BASE_SYMLINKS.get(platform.system(), set())
     current = path
     while True:
-        if os.path.islink(current):
+        if os.path.islink(current) and current not in allowed:
             raise WatchError(f"path component is a symlink: {current}", code="symlinked_path")
-        if os.path.lexists(current):
-            return
         parent = os.path.dirname(current)
         if parent == current:
             return
         current = parent
+
+
+def _makedirs_0700(path: str) -> None:
+    """Create path and any missing parent directories, forcing mode 0700 on
+    every directory this call actually creates.
+
+    os.makedirs(mode=...) only reliably applies that mode to the leaf under
+    a permissive umask -- intermediate components it creates along the way
+    keep the umask-reduced default instead. This creates each missing level
+    with os.mkdir() and chmod()s it explicitly. Also (re-)applies 0700 to
+    the leaf when it already existed, since callers use this for a
+    directory Watch mode owns and always wants at 0700; pre-existing
+    ancestors above the leaf are left untouched.
+    """
+    to_create = []
+    current = path
+    while not os.path.isdir(current):
+        to_create.append(current)
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+
+    for created in reversed(to_create):
+        os.mkdir(created)
+        os.chmod(created, DIR_MODE)
+    if not to_create:
+        os.chmod(path, DIR_MODE)
 
 
 def _nearest_existing_ancestor(path: str) -> str:
@@ -513,8 +548,7 @@ def cmd_init(args: argparse.Namespace) -> dict:
             code="invalid_child_timeout",
         )
 
-    os.makedirs(workdir, mode=DIR_MODE, exist_ok=True)
-    os.chmod(workdir, DIR_MODE)
+    _makedirs_0700(workdir)
 
     conn = _connect(path)
     try:

@@ -102,6 +102,60 @@ class TestInit(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertEqual(out["code"], "symlinked_path")
 
+    def test_symlinked_grandparent_above_existing_parent_rejected(self):
+        # A real (non-symlink) directory exists one level below a symlink,
+        # reached only via that symlinked component above it. The check must
+        # not stop at the first pre-existing ancestor -- it has to keep
+        # walking up and catch the symlink further above.
+        with tempfile.TemporaryDirectory() as d:
+            real_target = os.path.join(d, "target")
+            os.makedirs(real_target)
+            link = os.path.join(d, "link")
+            os.symlink(real_target, link)
+            existing_parent = os.path.join(link, "project")
+            os.makedirs(existing_parent)
+            wd = os.path.join(existing_parent, "deepsearch-watch")
+            code, out = run_cli("init", "--workdir", wd, "--child-timeout", "600")
+            self.assertEqual(code, 1)
+            self.assertEqual(out["code"], "symlinked_path")
+
+    def test_lock_probe_failure_removes_db(self):
+        with tempfile.TemporaryDirectory() as d:
+            wd = os.path.join(d, "deepsearch-watch")
+            orig = watch_state._lock_probe
+
+            def _broken_lock_probe(path, busy_timeout_ms=watch_state.LOCK_PROBE_BUSY_TIMEOUT_MS):
+                raise watch_state.WatchError(
+                    "simulated: second connection was not blocked",
+                    code="lock_probe_failed",
+                )
+
+            watch_state._lock_probe = _broken_lock_probe
+            try:
+                code, out = run_cli("init", "--workdir", wd, "--child-timeout", "600")
+            finally:
+                watch_state._lock_probe = orig
+            self.assertEqual(code, 1)
+            self.assertEqual(out["code"], "lock_probe_failed")
+            self.assertFalse(os.path.exists(os.path.join(wd, "state.sqlite3")))
+
+    def test_nested_workdir_creates_all_levels_0700(self):
+        with tempfile.TemporaryDirectory() as d:
+            wd = os.path.join(d, "a", "b", "c", "deepsearch-watch")
+            orig_umask = os.umask(0o022)
+            try:
+                code, out = run_cli("init", "--workdir", wd, "--child-timeout", "600")
+            finally:
+                os.umask(orig_umask)
+            self.assertEqual(code, 0)
+            for level in (
+                os.path.join(d, "a"),
+                os.path.join(d, "a", "b"),
+                os.path.join(d, "a", "b", "c"),
+                wd,
+            ):
+                self.assertEqual(stat.S_IMODE(os.stat(level).st_mode), 0o700, msg=level)
+
     def test_modes(self):
         with tempfile.TemporaryDirectory() as d:
             wd = os.path.join(d, "deepsearch-watch")
