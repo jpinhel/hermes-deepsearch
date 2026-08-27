@@ -856,6 +856,12 @@ class TestStartRun(unittest.TestCase):
 
 
 class TestTopic(unittest.TestCase):
+    """A command that takes the lease under a pinned clock persists a pinned
+    expiry, so every follow-up command it authorizes has to be pinned too --
+    inside that lease window. Left on the real clock, the follow-up passes
+    only while the wall clock happens to sit before the pinned expiry.
+    """
+
     def test_begin_creates_pending_topic_with_lease_and_lane(self):
         with tempfile.TemporaryDirectory() as d:
             wd = init_workdir(d)
@@ -961,10 +967,11 @@ class TestTopic(unittest.TestCase):
                 )
             self.assertEqual(code, 0, msg=begin)
 
-            code, out = run_cli(
-                "topic", "--workdir", wd, "--action", "activate",
-                "--run-token", begin["run_token"], "--topic", str(begin["topic_id"]),
-            )
+            with env(WATCH_STATE_NOW="2026-08-27T10:01:00Z"):
+                code, out = run_cli(
+                    "topic", "--workdir", wd, "--action", "activate",
+                    "--run-token", begin["run_token"], "--topic", str(begin["topic_id"]),
+                )
             self.assertEqual(code, 1)
             self.assertEqual(out["code"], "not_applied")
             self.assertEqual(
@@ -986,10 +993,11 @@ class TestTopic(unittest.TestCase):
             finally:
                 conn.close()
 
-            code, out = run_cli(
-                "topic", "--workdir", wd, "--action", "activate",
-                "--run-token", begin["run_token"], "--topic", str(begin["topic_id"]),
-            )
+            with env(WATCH_STATE_NOW="2026-08-27T10:01:00Z"):
+                code, out = run_cli(
+                    "topic", "--workdir", wd, "--action", "activate",
+                    "--run-token", begin["run_token"], "--topic", str(begin["topic_id"]),
+                )
             self.assertEqual((code, out), (0, {"status": "active"}))
             self.assertEqual(
                 db_query(wd, "SELECT lifecycle FROM topics WHERE id = ?", (begin["topic_id"],))[0][0],
@@ -1008,10 +1016,11 @@ class TestTopic(unittest.TestCase):
             topic_dir = os.path.join(wd, "topics", begin["slug"])
             self.assertTrue(os.path.isdir(topic_dir))
 
-            code, out = run_cli(
-                "topic", "--workdir", wd, "--action", "abort",
-                "--run-token", begin["run_token"], "--topic", str(begin["topic_id"]),
-            )
+            with env(WATCH_STATE_NOW="2026-08-27T10:01:00Z"):
+                code, out = run_cli(
+                    "topic", "--workdir", wd, "--action", "abort",
+                    "--run-token", begin["run_token"], "--topic", str(begin["topic_id"]),
+                )
             self.assertEqual((code, out), (0, {"status": "aborted"}))
             self.assertFalse(os.path.exists(topic_dir))
             self.assertEqual(db_query(wd, "SELECT COUNT(*) FROM topics")[0][0], 0)
@@ -1056,10 +1065,11 @@ class TestTopic(unittest.TestCase):
                 json.loads(setting(wd, "topic_bootstrap")), {"topic_id": topic_id, "action": "removing"}
             )
 
-            code, final = run_cli(
-                "topic", "--workdir", wd, "--action", "remove",
-                "--topic", str(topic_id), "--commit", "--run-token", out["run_token"],
-            )
+            with env(WATCH_STATE_NOW="2026-08-27T10:01:00Z"):
+                code, final = run_cli(
+                    "topic", "--workdir", wd, "--action", "remove",
+                    "--topic", str(topic_id), "--commit", "--run-token", out["run_token"],
+                )
             self.assertEqual((code, final), (0, {"status": "removed"}))
             self.assertEqual(db_query(wd, "SELECT COUNT(*) FROM topics")[0][0], 0)
             self.assertFalse(os.path.exists(os.path.join(wd, "topics", "topic-one")))
@@ -1083,10 +1093,11 @@ class TestTopic(unittest.TestCase):
                 )
             self.assertEqual(code, 0, msg=begin)
 
-            code, out = run_cli(
-                "topic", "--workdir", wd, "--action", "remove",
-                "--topic", str(topic_id), "--commit", "--run-token", begin["run_token"],
-            )
+            with env(WATCH_STATE_NOW="2026-08-27T10:01:00Z"):
+                code, out = run_cli(
+                    "topic", "--workdir", wd, "--action", "remove",
+                    "--topic", str(topic_id), "--commit", "--run-token", begin["run_token"],
+                )
             self.assertEqual(code, 1)
             self.assertEqual(out["code"], "cron_still_registered")
             self.assertEqual(db_query(wd, "SELECT COUNT(*) FROM topics")[0][0], 1)
