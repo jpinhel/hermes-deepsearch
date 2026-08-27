@@ -925,13 +925,16 @@ class TestCleanup(LaneCase):
     def test_status_reports_pending_cleanup_without_mutating(self):
         row = self._quarantine_one(now=SEAL_AT)
         set_run_status(self.wd, self.cycle_id, "finalized")
-        topics = os.path.join(self.wd, "topics")
+        # Scoped to the cycle tree, which is the whole of what cleanup ever
+        # touches. status DOES refresh the topic's rendered views one level up
+        # (Task 5) -- derived files, never reclaimable bytes.
+        cycles = watch_state.cycle_dir(self.wd, "topic-one", self.cycle_id)
 
-        before = snapshot_tree(topics)
+        before = snapshot_tree(cycles)
         with env(WATCH_STATE_NOW=PAST_RETENTION):
             code, out = run_cli("status", "--workdir", self.wd)
         self.assertEqual(code, 0, out)
-        self.assertEqual(snapshot_tree(topics), before)
+        self.assertEqual(snapshot_tree(cycles), before)
 
         pending = out["pending_cleanup"]
         self.assertEqual(pending["artifacts"], 1)

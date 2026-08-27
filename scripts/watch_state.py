@@ -26,6 +26,7 @@ import shutil
 import sqlite3
 import stat
 import sys
+import unicodedata
 import urllib.parse
 import zlib
 from datetime import datetime, timedelta, timezone
@@ -2479,12 +2480,984 @@ def pending_cleanup(conn: sqlite3.Connection, workdir: str) -> dict:
 
 
 # ============================================================
-# Candidate / apply (added by a later task)
+# Candidate / apply
 # ============================================================
 
+# Candidate matching bounds (spec section 10). The per-call caps bound one
+# adjudication; the aggregate bounds the whole topic and, once crossed, forces
+# partial + inconclusive rather than letting a starved pass look quiet.
+CANDIDATE_CONTEXT_MAX_FACTS = 20
+CANDIDATE_CONTEXT_TOKENS = 2500
+TOPIC_CONTEXT_TOKEN_BUDGET = 12000
+
+MAX_CANDIDATES = 12
+MAX_EVIDENCE_QUOTE_CHARS = 500
+MAX_DECISIONS_BYTES = 256 * 1024
+MAX_CANDIDATE_ID_CHARS = 64
+MAX_HANDLE_CHARS = 32
+MAX_TITLE_CHARS = 512
+DECISIONS_FILENAME = "decisions.json"
+
+SOURCE_EVENTS = ("new_source", "new_item", "content_change", "no_source_change")
+# Phase 1 applies these four; the rest need the evidence lifecycle that ships
+# with Phase 2, so a decisions.json carrying one is refused outright.
+PHASE1_BELIEF_EFFECTS = ("new_fact", "confirmation", "irrelevant", "inconclusive")
+DEFERRED_BELIEF_EFFECTS = ("correction", "conflict", "supersession")
+DECISIONS_HEALTH = ("complete", "partial", "failed")
+
+DECISIONS_KEYS = frozenset(
+    ("schema", "run_id", "topic_id", "cycle_id", "summary", "health", "candidates")
+)
+CANDIDATE_KEYS = frozenset(
+    (
+        "candidate_id", "handle", "source_event", "belief_effect", "url", "title",
+        "evidence_quote", "fact", "existing_fact_id", "summary_line",
+    )
+)
+FACT_KEYS = frozenset(
+    (
+        "proposition", "text", "scope", "observed_at", "published_at",
+        "effective_from", "effective_to",
+    )
+)
+FACT_TEMPORAL_KEYS = ("observed_at", "published_at", "effective_from", "effective_to")
+
+# Display labels are derived from the two axes, never guessed by the child
+# (spec section 3.1). Phase 1 only reaches the new_fact row of that table.
+# no_source_change + new_fact has no label in the spec, and 'discovered' would
+# claim a source event that did not happen, so it renders as 'noted'.
+DISPLAY_LABELS = {
+    ("new_source", "new_fact"): "discovered",
+    ("new_item", "new_fact"): "published",
+    ("content_change", "new_fact"): "modified",
+    ("no_source_change", "new_fact"): "noted",
+}
+
+_HEALTH_RANK = {"complete": 0, "partial": 1, "failed": 2}
+
+_WORD = re.compile(r"\w+", re.UNICODE)
+
+
+def _worst_health(left: str, right: str) -> str:
+    """Health only ever degrades: the decisions.json value is a floor, and what
+    the lanes actually did can push it down but never up.
+    """
+    return left if _HEALTH_RANK[left] >= _HEALTH_RANK[right] else right
+
+
+def _tokens(text: str) -> set:
+    """Normalize case and Unicode whitespace, then tokenize (spec section 3.2).
+
+    NFKC folds compatibility forms and non-breaking spaces into their ordinary
+    equivalents, so 'PRIX X' and 'prix x' produce the same tokens.
+    """
+    return set(_WORD.findall(unicodedata.normalize("NFKC", text).casefold()))
+
+
+def _require_cycle(conn: sqlite3.Connection, cycle_id: int, run_token: str) -> dict:
+    """Resolve a cycle that belongs to THIS run, inside the caller's transaction.
+
+    Ownership is proved by the token hash stored at cycle creation, exactly
+    like ingest-extracts: a valid lease for a different run is not authority
+    over this cycle.
+    """
+    columns = ("id", "topic_id", "run_id", "applied", "health", "research_outcome", "budget_flags")
+    row = conn.execute(
+        f"SELECT {', '.join(columns)} FROM cycles WHERE id = ? AND run_token_hash = ?",
+        (cycle_id, _hash_token(run_token)),
+    ).fetchone()
+    if row is None:
+        raise WatchError(f"cycle {cycle_id} does not belong to this run", code="unknown_cycle")
+    return dict(zip(columns, row))
+
+
+# ------------------------------------------------------------
+# candidate-context
+# ------------------------------------------------------------
+
+def rank_facts(conn: sqlite3.Connection, topic_id: int, text: str):
+    """Deterministic token-overlap ranking over EVERY fact of the topic, active
+    and historical alike (spec section 3.2).
+
+    Score is the size of the token intersection between the candidate and the
+    fact's proposition + text + scope; ties order by ascending fact id. A fact
+    sharing no token is not a match, so it never spends the caller's context
+    budget. Returns (facts, tokens_spent, truncated).
+    """
+    wanted = _tokens(text)
+    scored = []
+    for row in conn.execute(
+        "SELECT id, proposition, text, scope, status, effective_from, effective_to"
+        " FROM facts WHERE topic_id = ? ORDER BY id",
+        (topic_id,),
+    ).fetchall():
+        score = len(wanted & _tokens(f"{row[1]} {row[2]} {row[3]}"))
+        if score:
+            scored.append((-score, row[0], row))
+    scored.sort(key=lambda item: (item[0], item[1]))
+
+    facts, spent, truncated = [], 0, False
+    for _, _, row in scored:
+        entry = {
+            "id": row[0], "proposition": row[1], "text": row[2], "scope": row[3],
+            "status": row[4], "effective_from": row[5], "effective_to": row[6],
+        }
+        cost = estimate_tokens(json.dumps(entry, sort_keys=True))
+        if len(facts) >= CANDIDATE_CONTEXT_MAX_FACTS or spent + cost > CANDIDATE_CONTEXT_TOKENS:
+            truncated = True
+            break
+        facts.append(entry)
+        spent += cost
+    return facts, spent, truncated
+
+
+def cmd_candidate_context(args: argparse.Namespace) -> dict:
+    """Bounded historical context for one candidate, before it is classified.
+
+    The parent calls this for every admissible candidate, so the aggregate is
+    metered on the cycle: once a topic has spent its 12,000 tokens the reply
+    says so and the flag persists, which forces partial + inconclusive at apply
+    (spec section 10).
+    """
+    workdir = _resolve_workdir(args.workdir)
+    text = sys.stdin.read() if args.stdin else (args.text or "")
+    if not text.strip():
+        raise WatchError("--text or --stdin must carry the candidate text", code="missing_text")
+
+    conn = open_db(workdir)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            renew_lease(conn, args.run_token)
+            cycle = _require_cycle(conn, args.cycle, args.run_token)
+            facts, spent, truncated = rank_facts(conn, cycle["topic_id"], text)
+
+            flags = json.loads(cycle["budget_flags"])
+            used = int(flags.get("context_tokens_used", 0)) + spent
+            flags["context_tokens_used"] = used
+            if used >= TOPIC_CONTEXT_TOKEN_BUDGET:
+                flags["context_over_budget"] = True
+            conn.execute(
+                "UPDATE cycles SET budget_flags = ? WHERE id = ?",
+                (json.dumps(flags), cycle["id"]),
+            )
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
+
+        return {
+            "facts": facts,
+            "truncated": truncated,
+            "over_budget": bool(flags.get("context_over_budget")),
+        }
+    finally:
+        conn.close()
+
+
+# ------------------------------------------------------------
+# apply-cycle: reading and validating decisions.json
+# ------------------------------------------------------------
+
+def _read_decisions(workdir: str, slug: str, cycle_id: int) -> dict:
+    """Read the ONE helper-known decisions path for this cycle.
+
+    The helper exposes no `stage <file>` and accepts no caller-supplied
+    destination (spec section 5.2), so the path is derived here and the file is
+    opened without following symlinks.
+    """
+    path = os.path.join(cycle_dir(workdir, slug, cycle_id), DECISIONS_FILENAME)
+    try:
+        descriptor = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
+    except OSError:
+        raise WatchError(
+            f"no readable {DECISIONS_FILENAME} for cycle {cycle_id}", code="no_decisions"
+        )
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise WatchError(f"{DECISIONS_FILENAME} is not a regular file", code="no_decisions")
+        if info.st_size > MAX_DECISIONS_BYTES:
+            raise WatchError(
+                f"{DECISIONS_FILENAME} is {info.st_size} bytes, over the"
+                f" {MAX_DECISIONS_BYTES} byte limit",
+                code="decisions_too_large",
+            )
+        chunks = []
+        while True:
+            chunk = os.read(descriptor, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(descriptor)
+
+    raw = b"".join(chunks)
+    if len(raw) > MAX_DECISIONS_BYTES:
+        raise WatchError(
+            f"{DECISIONS_FILENAME} grew past the {MAX_DECISIONS_BYTES} byte limit",
+            code="decisions_too_large",
+        )
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise WatchError(f"{DECISIONS_FILENAME} is not valid UTF-8 JSON", code="invalid_json")
+    if not isinstance(doc, dict):
+        raise WatchError(f"{DECISIONS_FILENAME} must be a JSON object", code="invalid_json")
+    return doc
+
+
+def _require_text(value, field: str, code: str = "invalid_candidate", limit=None) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise WatchError(f"{field} must be a non-empty string", code=code)
+    if limit is not None and len(value) > limit:
+        raise WatchError(f"{field} is longer than {limit} characters", code=code)
+    return value
+
+
+def _validate_timestamp(value, field: str):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise WatchError(
+            f"{field} must be an ISO-8601 UTC string or null", code="invalid_timestamp"
+        )
+    try:
+        parse_iso(value)
+    except ValueError:
+        raise WatchError(
+            f"{field} must look like 2026-08-27T10:00:00Z, got {value!r}", code="invalid_timestamp"
+        )
+    return value
+
+
+def _validate_fact(fact: dict) -> dict:
+    unknown = sorted(set(fact) - FACT_KEYS)
+    if unknown:
+        raise WatchError(f"fact has unknown fields: {unknown}", code="unknown_field")
+
+    validated = {
+        "proposition": _require_text(fact.get("proposition"), "fact.proposition", "fact_required"),
+        "text": _require_text(fact.get("text"), "fact.text", "fact_required"),
+        "scope": fact.get("scope") or "",
+    }
+    if not isinstance(validated["scope"], str):
+        raise WatchError("fact.scope must be a string", code="invalid_candidate")
+    for key in FACT_TEMPORAL_KEYS:
+        validated[key] = _validate_timestamp(fact.get(key), f"fact.{key}")
+
+    start, end = validated["effective_from"], validated["effective_to"]
+    if start and end and parse_iso(start) > parse_iso(end):
+        raise WatchError(
+            f"fact.effective_from {start} is after fact.effective_to {end}", code="invalid_period"
+        )
+    return validated
+
+
+def _validate_candidate(conn: sqlite3.Connection, topic_id: int, entry, seen: set) -> dict:
+    if not isinstance(entry, dict):
+        raise WatchError("each candidate must be a JSON object", code="invalid_candidate")
+    unknown = sorted(set(entry) - CANDIDATE_KEYS)
+    if unknown:
+        raise WatchError(f"candidate has unknown fields: {unknown}", code="unknown_field")
+
+    candidate_id = _require_text(
+        entry.get("candidate_id"), "candidate_id", limit=MAX_CANDIDATE_ID_CHARS
+    )
+    if candidate_id in seen:
+        raise WatchError(f"duplicate candidate_id: {candidate_id}", code="invalid_candidate")
+    seen.add(candidate_id)
+
+    source_event = entry.get("source_event")
+    if source_event not in SOURCE_EVENTS:
+        raise WatchError(
+            f"source_event must be one of {list(SOURCE_EVENTS)}, got {source_event!r}",
+            code="invalid_source_event",
+        )
+
+    effect = entry.get("belief_effect")
+    if effect in DEFERRED_BELIEF_EFFECTS:
+        raise WatchError(
+            f"belief_effect {effect!r} is not applied in Phase 1; classify the candidate"
+            " inconclusive and rewrite decisions.json",
+            code="phase1_effect",
+        )
+    if effect not in PHASE1_BELIEF_EFFECTS:
+        raise WatchError(
+            f"belief_effect must be one of {list(PHASE1_BELIEF_EFFECTS)}, got {effect!r}",
+            code="invalid_belief_effect",
+        )
+
+    quote = entry.get("evidence_quote") or ""
+    if not isinstance(quote, str):
+        raise WatchError("evidence_quote must be a string", code="invalid_candidate")
+    if len(quote) > MAX_EVIDENCE_QUOTE_CHARS:
+        raise WatchError(
+            f"evidence_quote is {len(quote)} characters, over the"
+            f" {MAX_EVIDENCE_QUOTE_CHARS} character limit",
+            code="quote_too_long",
+        )
+
+    handle = entry.get("handle")
+    if handle is not None:
+        handle = _require_text(handle, "handle", limit=MAX_HANDLE_CHARS)
+    url = entry.get("url")
+    if url is not None and (not isinstance(url, str) or len(url) > MAX_URL_CHARS):
+        raise WatchError("url must be a string no longer than the URL limit", code="invalid_url")
+    title = entry.get("title") or ""
+    if not isinstance(title, str) or len(title) > MAX_TITLE_CHARS:
+        raise WatchError(
+            f"title must be a string no longer than {MAX_TITLE_CHARS} characters",
+            code="invalid_candidate",
+        )
+
+    fact = entry.get("fact")
+    existing_fact_id = entry.get("existing_fact_id")
+    if effect == "new_fact":
+        if not isinstance(fact, dict):
+            raise WatchError("belief_effect new_fact requires a fact object", code="fact_required")
+        fact = _validate_fact(fact)
+        if existing_fact_id is not None:
+            raise WatchError(
+                "existing_fact_id belongs to a confirmation, not a new_fact",
+                code="unexpected_existing_fact",
+            )
+    else:
+        if fact is not None:
+            raise WatchError(
+                f"belief_effect {effect} must not carry a fact object", code="unexpected_fact"
+            )
+        if effect == "confirmation":
+            if not isinstance(existing_fact_id, int) or isinstance(existing_fact_id, bool):
+                raise WatchError(
+                    "belief_effect confirmation requires existing_fact_id",
+                    code="existing_fact_required",
+                )
+            known = conn.execute(
+                "SELECT 1 FROM facts WHERE id = ? AND topic_id = ? AND status = 'active'",
+                (existing_fact_id, topic_id),
+            ).fetchone()
+            if known is None:
+                raise WatchError(
+                    f"existing_fact_id {existing_fact_id} is not an active fact of this topic",
+                    code="unknown_fact",
+                )
+        elif existing_fact_id is not None:
+            raise WatchError(
+                f"belief_effect {effect} must not carry existing_fact_id",
+                code="unexpected_existing_fact",
+            )
+
+    return {
+        "candidate_id": candidate_id,
+        "handle": handle,
+        "source_event": source_event,
+        "belief_effect": effect,
+        "url": url,
+        "title": title,
+        "evidence_quote": quote,
+        "fact": fact,
+        "existing_fact_id": existing_fact_id,
+        "summary_line": _require_text(entry.get("summary_line"), "summary_line"),
+    }
+
+
+def _validate_decisions(conn: sqlite3.Connection, doc: dict, cycle: dict, topic_id: int) -> dict:
+    """Refuse the WHOLE file on any structural problem, before anything is
+    written: a half-applied decisions.json is exactly what section 5.2's single
+    transaction exists to prevent.
+    """
+    unknown = sorted(set(doc) - DECISIONS_KEYS)
+    if unknown:
+        raise WatchError(
+            f"{DECISIONS_FILENAME} has unknown fields: {unknown}", code="unknown_field"
+        )
+    if doc.get("schema") != 1:
+        raise WatchError(
+            f"{DECISIONS_FILENAME} schema must be 1, got {doc.get('schema')!r}",
+            code="schema_mismatch",
+        )
+    if (doc.get("run_id"), doc.get("topic_id"), doc.get("cycle_id")) != (
+        cycle["run_id"],
+        topic_id,
+        cycle["id"],
+    ):
+        raise WatchError(
+            f"{DECISIONS_FILENAME} does not identify run {cycle['run_id']},"
+            f" topic {topic_id}, cycle {cycle['id']}",
+            code="id_mismatch",
+        )
+
+    health = doc.get("health")
+    if health not in DECISIONS_HEALTH:
+        raise WatchError(
+            f"health must be one of {list(DECISIONS_HEALTH)}, got {health!r}",
+            code="invalid_health",
+        )
+
+    summary = doc.get("summary", "")
+    if not isinstance(summary, str):
+        raise WatchError("summary must be a string", code="invalid_summary")
+    if estimate_tokens(summary) > BRIEF_SUMMARY_TOKENS:
+        raise WatchError(
+            f"summary is about {estimate_tokens(summary)} tokens, over the"
+            f" {BRIEF_SUMMARY_TOKENS} token limit",
+            code="summary_too_long",
+        )
+
+    candidates = doc.get("candidates", [])
+    if not isinstance(candidates, list):
+        raise WatchError("candidates must be a JSON list", code="invalid_candidate")
+    if len(candidates) > MAX_CANDIDATES:
+        raise WatchError(
+            f"{len(candidates)} candidates, over the {MAX_CANDIDATES} per topic limit",
+            code="too_many_candidates",
+        )
+
+    seen = set()
+    return {
+        "summary": summary,
+        "health": health,
+        "candidates": [_validate_candidate(conn, topic_id, entry, seen) for entry in candidates],
+    }
+
+
+# ------------------------------------------------------------
+# apply-cycle: the single transaction
+# ------------------------------------------------------------
+
+def _require_terminal_lanes(conn: sqlite3.Connection, cycle_id: int) -> None:
+    """apply-cycle accepts only terminal lane states (spec section 4): a lane
+    still open or mid-seal means ingestion has not finished deciding what is
+    admissible, so no snapshot may be trusted yet.
+    """
+    unsealed = conn.execute(
+        "SELECT lane_id, seal_state FROM cycle_lanes"
+        " WHERE cycle_id = ? AND seal_state NOT IN ('sealed', 'discarded') ORDER BY rowid",
+        (cycle_id,),
+    ).fetchall()
+    if unsealed:
+        raise WatchError(
+            f"lane {unsealed[0][0]} is {unsealed[0][1]}; run ingest-extracts first",
+            code="lanes_not_sealed",
+        )
+
+
+def _cycle_lane_id(conn: sqlite3.Connection, cycle_id: int) -> str:
+    row = conn.execute(
+        "SELECT lane_id FROM cycle_lanes WHERE cycle_id = ? ORDER BY rowid LIMIT 1", (cycle_id,)
+    ).fetchone()
+    if row is None:
+        raise WatchError(f"cycle {cycle_id} has no lane", code="no_lane")
+    return row[0]
+
+
+def _cited_extract(conn: sqlite3.Connection, cycle_id: int, handle):
+    """Resolve a candidate's handle to admissible evidence.
+
+    Returns (extract, None) for a snapshotted extract of THIS cycle, or
+    (None, reason) for every other outcome. A bad handle is not a validation
+    error -- it is quarantine metadata (spec section 4), so that forgetting
+    register-extract stays visible and retryable instead of silently
+    discarding the evidence.
+    """
+    if handle is None:
+        return None, "no_handle"
+    columns = ("id", "lane_id", "canonical_url", "content_hash", "snapshot_z", "state")
+    row = conn.execute(
+        f"SELECT {', '.join(columns)} FROM cycle_extracts"
+        " WHERE cycle_id = ? AND kind = 'file' AND handle = ? ORDER BY id LIMIT 1",
+        (cycle_id, handle),
+    ).fetchone()
+    if row is None:
+        return None, "unknown_handle"
+    extract = dict(zip(columns, row))
+    if extract["state"] != "snapshotted":
+        return None, f"extract_{extract['state']}"
+    return extract, None
+
+
+def _quarantine_candidate(
+    conn: sqlite3.Connection, cycle_id: int, lane_id: str, entry: dict, reason: str, now: str
+) -> None:
+    """Keep an uncitable candidate as bounded metadata: its id, the URL it
+    claimed, and why it was rejected. No bytes, no source, no fact. The
+    child-controlled candidate id lands in `filename`, the column that already
+    holds child-chosen names as metadata only.
+    """
+    conn.execute(
+        "INSERT INTO cycle_extracts (cycle_id, lane_id, kind, handle, canonical_url, filename,"
+        " state, reason, created_at) VALUES (?, ?, 'candidate', ?, ?, ?, 'quarantined', ?, ?)",
+        (cycle_id, lane_id, entry["handle"], entry["url"], entry["candidate_id"], reason, now),
+    )
+
+
+def _upsert_source(conn: sqlite3.Connection, topic_id: int, extract: dict, entry: dict, now: str):
+    """Find or create the topic-local source row for a cited extract.
+
+    Deduplication is by the canonicalized URL the HELPER recorded at
+    registration, never the URL the child restated. A source keeps the baseline
+    of its first valid snapshot forever: a later cycle refreshes the success
+    timestamps and nothing else (spec section 4).
+    """
+    url = extract["canonical_url"]
+    row = conn.execute(
+        "SELECT id, citation_number FROM sources WHERE topic_id = ? AND canonical_url = ?",
+        (topic_id, url),
+    ).fetchone()
+    if row is not None:
+        conn.execute(
+            "UPDATE sources SET last_attempt_at = ?, last_success_at = ? WHERE id = ?",
+            (now, now, row[0]),
+        )
+        return row[0], row[1]
+
+    citation_number = conn.execute(
+        "SELECT COALESCE(MAX(citation_number), 0) + 1 FROM sources WHERE topic_id = ?", (topic_id,)
+    ).fetchone()[0]
+    source_id = conn.execute(
+        "INSERT INTO sources (topic_id, citation_number, canonical_url, title, first_fetch_at,"
+        " last_attempt_at, last_success_at, baseline_hash, baseline_text_z, current_version_hash)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            topic_id, citation_number, url, entry["title"], now, now, now,
+            extract["content_hash"], extract["snapshot_z"], extract["content_hash"],
+        ),
+    ).lastrowid
+    return source_id, citation_number
+
+
+def _commit_new_fact(
+    conn: sqlite3.Connection, cycle_id: int, topic_id: int, entry: dict, extract: dict, now: str
+) -> None:
+    """One new fact, its source, its immutable evidence relation, and the
+    digest row that makes it reportable.
+    """
+    source_id, _ = _upsert_source(conn, topic_id, extract, entry, now)
+    fact = entry["fact"]
+    fact_id = conn.execute(
+        "INSERT INTO facts (topic_id, proposition, text, scope, status, observed_at, published_at,"
+        " effective_from, effective_to, version, created_at)"
+        " VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, 1, ?)",
+        (
+            topic_id, fact["proposition"], fact["text"], fact["scope"], fact["observed_at"],
+            fact["published_at"], fact["effective_from"], fact["effective_to"], now,
+        ),
+    ).lastrowid
+    conn.execute(
+        "INSERT INTO fact_sources (fact_id, source_id, source_version_hash, evidence_quote)"
+        " VALUES (?, ?, ?, ?)",
+        (fact_id, source_id, extract["content_hash"], entry["evidence_quote"]),
+    )
+    conn.execute(
+        "INSERT INTO cycle_findings (cycle_id, source_event, belief_effect, display_label,"
+        " fact_id, citations, summary_line) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            cycle_id, entry["source_event"], entry["belief_effect"],
+            DISPLAY_LABELS[(entry["source_event"], entry["belief_effect"])],
+            fact_id, json.dumps([source_id]), entry["summary_line"],
+        ),
+    )
+
+
+def _cycle_outcome(
+    conn: sqlite3.Connection, cycle: dict, reported: str, quarantined: int,
+    inconclusive: bool, findings: int,
+):
+    """Execution health and research outcome are separate fields (section 6).
+
+    Health is the worst of what the agent reported and what the lanes actually
+    did. The outcome reports findings first, then everything that stops a pass
+    from being honestly quiet: 'quiet' means complete execution with nothing to
+    report, so a degraded pass with no findings is inconclusive, never silent.
+    """
+    cycle_id = cycle["id"]
+    lanes = conn.execute(
+        "SELECT seal_state, join_status FROM cycle_lanes WHERE cycle_id = ?", (cycle_id,)
+    ).fetchall()
+    joined = any(state == "sealed" and status == "joined_success" for state, status in lanes)
+    discarded = any(state == "discarded" for state, _ in lanes)
+    admissible = conn.execute(
+        "SELECT COUNT(*) FROM cycle_extracts WHERE cycle_id = ? AND kind = 'file'"
+        " AND state = 'snapshotted'",
+        (cycle_id,),
+    ).fetchone()[0]
+    degraded = conn.execute(
+        "SELECT COUNT(*) FROM cycle_extracts WHERE cycle_id = ? AND kind = 'file'"
+        " AND state IN ('missing', 'invalid', 'quarantined')",
+        (cycle_id,),
+    ).fetchone()[0]
+    over_budget = bool(json.loads(cycle["budget_flags"]).get("context_over_budget"))
+
+    health = reported
+    if discarded or degraded or quarantined or over_budget:
+        health = _worst_health(health, "partial")
+    if not admissible and not joined:
+        health = _worst_health(health, "failed")
+
+    if findings:
+        outcome = "findings"
+    elif inconclusive or quarantined or over_budget or health != "complete":
+        outcome = "inconclusive"
+    else:
+        outcome = "quiet"
+    return health, outcome
+
+
+def _commit_cycle(conn: sqlite3.Connection, cycle: dict, topic_id: int, plan: dict) -> dict:
+    """Apply every candidate, the new Summary, and the outcome pair -- all
+    inside the caller's single transaction (spec section 5.2 step 6).
+    """
+    now = now_iso()
+    lane_id = _cycle_lane_id(conn, cycle["id"])
+    findings = quarantined = 0
+    inconclusive = False
+
+    for entry in plan["candidates"]:
+        extract, reason = _cited_extract(conn, cycle["id"], entry["handle"])
+        if extract is None:
+            _quarantine_candidate(conn, cycle["id"], lane_id, entry, reason, now)
+            quarantined += 1
+            continue
+
+        effect = entry["belief_effect"]
+        if effect == "new_fact":
+            _commit_new_fact(conn, cycle["id"], topic_id, entry, extract, now)
+            findings += 1
+        elif effect == "confirmation":
+            # A confirmation supports an existing scoped fact without changing
+            # it: last_confirmed is the only column it may touch (section 3.1).
+            conn.execute(
+                "UPDATE facts SET last_confirmed = ? WHERE id = ?",
+                (now, entry["existing_fact_id"]),
+            )
+        elif effect == "inconclusive":
+            inconclusive = True
+        # 'irrelevant' does not change the watched dossier at all.
+
+    health, outcome = _cycle_outcome(
+        conn, cycle, plan["health"], quarantined, inconclusive, findings
+    )
+    flags = json.loads(cycle["budget_flags"])
+    if quarantined:
+        flags["quarantined_candidates"] = quarantined
+
+    conn.execute(
+        "UPDATE topics SET summary = ?, summary_revision = summary_revision + 1 WHERE id = ?",
+        (plan["summary"], topic_id),
+    )
+    conn.execute(
+        "UPDATE cycles SET applied = 1, health = ?, research_outcome = ?, budget_flags = ?"
+        " WHERE id = ? AND applied = 0",
+        (health, outcome, json.dumps(flags), cycle["id"]),
+    )
+    return {
+        "status": "applied", "findings": findings, "health": health, "research_outcome": outcome
+    }
+
+
+def _applied_report(conn: sqlite3.Connection, cycle_id: int, status: str) -> dict:
+    """What a cycle already committed, read back rather than recomputed."""
+    health, outcome = conn.execute(
+        "SELECT health, research_outcome FROM cycles WHERE id = ?", (cycle_id,)
+    ).fetchone()
+    findings = conn.execute(
+        "SELECT COUNT(*) FROM cycle_findings WHERE cycle_id = ?", (cycle_id,)
+    ).fetchone()[0]
+    return {"status": status, "findings": findings, "health": health, "research_outcome": outcome}
+
+
+def _noop_apply(conn: sqlite3.Connection, workdir: str, cycle: dict) -> dict:
+    """An applied cycle is terminal: report the stored counters, mutate no
+    canonical state, and only catch up rendering the first apply may have owed.
+    """
+    result = _applied_report(conn, cycle["id"], "noop")
+    result["render"] = ensure_views_fresh(conn, workdir, cycle["topic_id"], cycle["id"])["render"]
+    return result
+
+
+def cmd_apply_cycle(args: argparse.Namespace) -> dict:
+    """Commit one research cycle: all of it, or none of it.
+
+    The idempotency key is (run_id, topic_id, cycle_id), carried by the cycle
+    row itself -- which only this run's token can resolve. A re-invocation
+    after a successful apply neither re-reads nor re-validates decisions.json.
+    """
+    workdir = _resolve_workdir(args.workdir)
+    conn = open_db(workdir)
+    try:
+        token = args.run_token
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            require_run_token(conn, token)
+            cycle = _require_cycle(conn, args.cycle, token)
+            topic = _load_topic(conn, cycle["topic_id"])
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
+
+        if cycle["applied"]:
+            return _noop_apply(conn, workdir, cycle)
+
+        _require_terminal_lanes(conn, cycle["id"])
+        doc = _read_decisions(workdir, topic["slug"], cycle["id"])
+        plan = _validate_decisions(conn, doc, cycle, cycle["topic_id"])
+
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            renew_lease(conn, token)
+            # Re-read under the write lock: authorization, the applied flag and
+            # the metered context budget must come from the same snapshot as
+            # the writes they guard.
+            current = _require_cycle(conn, args.cycle, token)
+            if current["applied"]:
+                conn.execute("ROLLBACK")
+                return _noop_apply(conn, workdir, current)
+            result = _commit_cycle(conn, current, current["topic_id"], plan)
+            _fault("apply_mid")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
+
+        # Rendering sits outside the transaction on purpose: canonical state is
+        # committed, and a render failure only leaves the views stale for the
+        # next command to regenerate (spec section 5.2 step 7).
+        try:
+            render_topic(conn, workdir, cycle["topic_id"], cycle["id"])
+            result["render"] = "ok"
+        except (OSError, sqlite3.Error, WatchError):
+            result["render"] = "stale"
+        return result
+    finally:
+        conn.close()
+
+
 # ============================================================
-# Render (added by a later task)
+# Render
 # ============================================================
+# Rendered views are derived, never canonical (spec section 2). Each carries
+# the database revision it was built from, so a stale file is detectable
+# without reading the whole database back.
+
+DOSSIER_MAX_FACTS = 200
+HISTORY_MAX_FACTS = 200
+
+_REVISION_HEADER = re.compile(r"^<!-- revision: (\d+) -->")
+
+
+def _revision_header(revision: int) -> str:
+    return f"<!-- revision: {revision} -->"
+
+
+def _write_view(path: str, content: str) -> None:
+    """Write one rendered view: private, truncating, never through a symlink."""
+    _makedirs_0700(os.path.dirname(path))
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_NOFOLLOW, FILE_MODE)
+    try:
+        os.write(descriptor, content.encode("utf-8"))
+    finally:
+        os.close(descriptor)
+    os.chmod(path, FILE_MODE)
+
+
+def _view_revision(path: str):
+    """The revision a rendered file claims, or None when it is absent,
+    unreadable, or does not start with the header.
+    """
+    try:
+        descriptor = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        head = os.read(descriptor, 64)
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+    match = _REVISION_HEADER.match(head.decode("utf-8", "ignore"))
+    return int(match.group(1)) if match else None
+
+
+def _fact_citations(conn: sqlite3.Connection, topic_id: int) -> dict:
+    """fact id -> its citation numbers, in citation order."""
+    citations = {}
+    for fact_id, number in conn.execute(
+        "SELECT fs.fact_id, s.citation_number FROM fact_sources fs"
+        " JOIN sources s ON s.id = fs.source_id WHERE s.topic_id = ?"
+        " ORDER BY fs.fact_id, s.citation_number",
+        (topic_id,),
+    ).fetchall():
+        citations.setdefault(fact_id, []).append(number)
+    return citations
+
+
+def _fact_line(row, citations: dict) -> str:
+    fact_id, proposition, text, scope = row
+    marks = "".join(f"[{number}]" for number in citations.get(fact_id, []))
+    scoped = f" ({scope})" if scope else ""
+    return f"- {proposition}: {text}{scoped}{' ' + marks if marks else ''}"
+
+
+def _render_dossier(
+    conn: sqlite3.Connection, topic_id: int, question: str, summary: str, revision: int
+) -> str:
+    rows = conn.execute(
+        "SELECT id, proposition, text, scope FROM facts WHERE topic_id = ? AND status = 'active'"
+        " ORDER BY id LIMIT ?",
+        (topic_id, DOSSIER_MAX_FACTS + 1),
+    ).fetchall()
+    truncated = len(rows) > DOSSIER_MAX_FACTS
+    rows = rows[:DOSSIER_MAX_FACTS]
+    citations = _fact_citations(conn, topic_id)
+
+    lines = [_revision_header(revision), "", f"# {question}", "", "## Summary", ""]
+    lines.append(summary if summary else "No summary recorded yet.")
+    lines += ["", "## Active facts", ""]
+    if rows:
+        lines += [_fact_line(row, citations) for row in rows]
+    else:
+        lines.append("No active facts recorded yet.")
+    if truncated:
+        lines += ["", f"Truncated at {DOSSIER_MAX_FACTS} active facts; the rest stay queryable."]
+    return "\n".join(lines) + "\n"
+
+
+def _render_sources(conn: sqlite3.Connection, topic_id: int, revision: int) -> str:
+    rows = conn.execute(
+        "SELECT citation_number, title, canonical_url, first_fetch_at, last_success_at"
+        " FROM sources WHERE topic_id = ? ORDER BY citation_number",
+        (topic_id,),
+    ).fetchall()
+    lines = [_revision_header(revision), "", "# Sources", ""]
+    if not rows:
+        lines.append("No sources recorded yet.")
+    for number, title, url, first_fetch, last_success in rows:
+        lines.append(
+            f"[{number}] {title or 'untitled'} - {url}"
+            f" (first fetch {first_fetch or 'unknown'}, last success {last_success or 'never'})"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _render_history(conn: sqlite3.Connection, topic_id: int, revision: int) -> str:
+    rows = conn.execute(
+        "SELECT id, proposition, text, scope, status, status_changed_at FROM facts"
+        " WHERE topic_id = ? AND status != 'active'"
+        " ORDER BY COALESCE(status_changed_at, created_at) DESC, id DESC LIMIT ?",
+        (topic_id, HISTORY_MAX_FACTS),
+    ).fetchall()
+    lines = [_revision_header(revision), "", "# Fact history", ""]
+    if not rows:
+        # Phase 1 commits no fact transitions, so this section is empty by
+        # design rather than missing.
+        lines.append("No historical facts: Phase 1 records no fact transitions.")
+    for _, proposition, text, scope, status, changed_at in rows:
+        scoped = f" ({scope})" if scope else ""
+        lines.append(
+            f"- [{status}] {proposition}: {text}{scoped} (since {changed_at or 'unknown'})"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _render_delta(conn: sqlite3.Connection, cycle_id: int, revision: int) -> str:
+    rows = conn.execute(
+        "SELECT display_label, summary_line FROM cycle_findings WHERE cycle_id = ? ORDER BY id",
+        (cycle_id,),
+    ).fetchall()
+    lines = [_revision_header(revision), "", f"# Cycle {cycle_id} delta", ""]
+    if not rows:
+        lines.append("No reportable findings committed by this cycle.")
+    lines += [f"- [{label}] {line}" for label, line in rows]
+    return "\n".join(lines) + "\n"
+
+
+def _render_trace(conn: sqlite3.Connection, cycle_id: int, revision: int) -> str:
+    row = conn.execute(
+        "SELECT topic_id, run_id, run_status, health, research_outcome, applied, budget_flags"
+        " FROM cycles WHERE id = ?",
+        (cycle_id,),
+    ).fetchone()
+    report = _ingest_report(conn, cycle_id)
+    candidates = [
+        {"candidate_id": candidate_id, "handle": handle, "reason": reason}
+        for candidate_id, handle, reason in conn.execute(
+            "SELECT filename, handle, reason FROM cycle_extracts"
+            " WHERE cycle_id = ? AND kind = 'candidate' ORDER BY id",
+            (cycle_id,),
+        ).fetchall()
+    ]
+    trace = {
+        "revision": revision,
+        "cycle_id": cycle_id,
+        "topic_id": row[0],
+        "run_id": row[1],
+        "run_status": row[2],
+        "health": row[3],
+        "research_outcome": row[4],
+        "applied": bool(row[5]),
+        "budget_flags": json.loads(row[6]),
+        "lanes": report["lanes"],
+        "extracts": report["extracts"],
+        "quarantined": report["quarantined"],
+        "quarantined_candidates": candidates,
+    }
+    return json.dumps(trace, indent=2, sort_keys=True) + "\n"
+
+
+def render_topic(conn: sqlite3.Connection, workdir: str, topic_id: int, cycle_id=None) -> None:
+    """Render every view of one topic from the committed revision.
+
+    Called after apply-cycle commits, and by ensure_views_fresh whenever a
+    rendered file no longer matches the database.
+    """
+    row = conn.execute(
+        "SELECT slug, question, summary, summary_revision FROM topics WHERE id = ?", (topic_id,)
+    ).fetchone()
+    if row is None:
+        raise WatchError(f"unknown topic: {topic_id}", code="unknown_topic")
+    slug, question, summary, revision = row
+    directory = _topic_dir(workdir, slug)
+
+    _write_view(
+        os.path.join(directory, "dossier.md"),
+        _render_dossier(conn, topic_id, question, summary, revision),
+    )
+    _write_view(os.path.join(directory, "sources.md"), _render_sources(conn, topic_id, revision))
+    _write_view(
+        os.path.join(directory, "facts-history.md"), _render_history(conn, topic_id, revision)
+    )
+    if cycle_id is not None:
+        cycle_root = cycle_dir(workdir, slug, cycle_id)
+        _write_view(os.path.join(cycle_root, "delta.md"), _render_delta(conn, cycle_id, revision))
+        _write_view(
+            os.path.join(cycle_root, "trace.json"), _render_trace(conn, cycle_id, revision)
+        )
+
+
+def ensure_views_fresh(conn: sqlite3.Connection, workdir: str, topic_id: int, cycle_id=None) -> dict:
+    """Regenerate a topic's views when they no longer carry the committed
+    revision (spec section 2). Cheap: one header read decides.
+
+    Best effort by design -- a command that merely happens to return a view
+    path must not fail because rendering could not write.
+    """
+    row = conn.execute(
+        "SELECT slug, summary_revision FROM topics WHERE id = ?", (topic_id,)
+    ).fetchone()
+    if row is None:
+        raise WatchError(f"unknown topic: {topic_id}", code="unknown_topic")
+    slug, revision = row
+    dossier = os.path.join(_topic_dir(workdir, slug), "dossier.md")
+
+    render = "ok"
+    if _view_revision(dossier) != revision:
+        try:
+            render_topic(conn, workdir, topic_id, cycle_id)
+        except (OSError, sqlite3.Error):
+            render = "stale"
+    return {"dossier": dossier, "revision": revision, "render": render}
 
 # ============================================================
 # Cron / preflight / status
@@ -2526,11 +3499,29 @@ def cmd_status(args: argparse.Namespace) -> dict:
     only ever REPORTS what retention would reclaim -- performing it is
     reserved for the token-bearing commands (spec section 4). Topics, lease,
     cron registration, and the last outcome pair arrive with the cron task.
+
+    Returning a view path obliges the command to hand back a CURRENT one, so
+    stale views regenerate here (spec section 2). That writes derived files
+    only: no canonical state changes, and no pending recovery or cleanup runs.
     """
     workdir = _resolve_workdir(args.workdir)
     conn = open_db(workdir)
     try:
-        return {"pending_cleanup": pending_cleanup(conn, workdir)}
+        topics = []
+        for topic_id, slug in conn.execute(
+            "SELECT id, slug FROM topics WHERE lifecycle IN ('pending', 'active') ORDER BY id"
+        ).fetchall():
+            views = ensure_views_fresh(conn, workdir, topic_id)
+            topics.append(
+                {
+                    "id": topic_id,
+                    "slug": slug,
+                    "revision": views["revision"],
+                    "dossier": views["dossier"],
+                    "views": views["render"],
+                }
+            )
+        return {"topics": topics, "pending_cleanup": pending_cleanup(conn, workdir)}
     finally:
         conn.close()
 
@@ -2591,11 +3582,23 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ingest.add_argument("--cycle", type=int, required=True)
     p_ingest.add_argument("--lane-status", action="append", default=None)
 
+    p_context = subparsers.add_parser("candidate-context")
+    p_context.add_argument("--workdir", default=DEFAULT_WORKDIR)
+    p_context.add_argument("--run-token", required=True)
+    p_context.add_argument("--cycle", type=int, required=True)
+    p_context.add_argument("--text", default=None)
+    p_context.add_argument("--stdin", action="store_true")
+
+    p_apply = subparsers.add_parser("apply-cycle")
+    p_apply.add_argument("--workdir", default=DEFAULT_WORKDIR)
+    p_apply.add_argument("--run-token", required=True)
+    p_apply.add_argument("--cycle", type=int, required=True)
+
     p_status = subparsers.add_parser("status")
     p_status.add_argument("--workdir", default=DEFAULT_WORKDIR)
 
-    # Later tasks add subparsers here: cron, delivery-preflight,
-    # candidate-context, apply-cycle. Unknown commands stay a usage error.
+    # Later tasks add subparsers here: cron and delivery-preflight. Unknown
+    # commands stay a usage error.
 
     return parser
 
@@ -2607,6 +3610,8 @@ _COMMANDS = {
     "topic": cmd_topic,
     "register-extract": cmd_register_extract,
     "ingest-extracts": cmd_ingest_extracts,
+    "candidate-context": cmd_candidate_context,
+    "apply-cycle": cmd_apply_cycle,
     "status": cmd_status,
 }
 
