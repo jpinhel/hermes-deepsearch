@@ -18,7 +18,7 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 import watch_state
 
-from test_watch_state import db_query, env, init_workdir, run_cli
+from test_watch_state import db_query, env, init_workdir, lease_row, run_cli
 
 _is_real_dir = watch_state._is_real_dir
 
@@ -29,6 +29,8 @@ SEAL_AT = "2020-01-01T00:00:00Z"
 SEAL_LATER = "2020-01-01T00:05:00Z"
 WITHIN_RETENTION = "2020-01-05T00:00:00Z"
 PAST_RETENTION = "2020-01-12T00:00:00Z"
+# Used only to close a lease window mid-command; far past any real lease.
+FAR_FUTURE = "2031-01-01T00:00:00Z"
 
 
 # ------------------------------------------------------------------
@@ -181,6 +183,29 @@ class LaneCase(unittest.TestCase):
     def quarantined_names(self):
         return sorted(os.listdir(self.quarantine)) if os.path.isdir(self.quarantine) else []
 
+    def _quarantine_one(self, body=b"unregistered bytes", now=None):
+        """Seal the lane with one unregistered artifact; returns its row."""
+        write_file(os.path.join(self.incoming, "surprise.md"), body)
+        code, out = self.seal(now=now)
+        self.assertEqual(code, 0, out)
+        return [r for r in extract_rows(self.wd) if r[3] == "quarantined"][0]
+
+    def _reclaimable_artifact(self, run_status="finalized"):
+        """One quarantined artifact of a terminal cycle, old enough that
+        cleanup wants to delete it at PAST_RETENTION. Returns its path.
+        """
+        row = self._quarantine_one(now=SEAL_AT)
+        set_run_status(self.wd, self.cycle_id, run_status)
+        return os.path.join(self.quarantine, row[8])
+
+    def _activate_topic_for_start_run(self):
+        conn = watch_state.open_db(self.wd)
+        try:
+            conn.execute("UPDATE topics SET lifecycle = 'active' WHERE id = ?", (self.topic_id,))
+            conn.execute("DELETE FROM leases")
+        finally:
+            conn.close()
+
 
 # ------------------------------------------------------------------
 # register-extract
@@ -206,6 +231,20 @@ class TestRegister(LaneCase):
                     watch_state.canonicalize_url(raw)
                 self.assertEqual(caught.exception.code, "invalid_url")
         code, out = register(self.wd, self.lane_token, "file:///etc/passwd")
+        self.assertEqual((code, out["code"]), (1, "invalid_url"))
+        self.assertEqual(extract_rows(self.wd), [])
+
+    def test_urls_with_credentials_are_refused(self):
+        for raw in (
+            "https://user:pass@example.com/a",
+            "https://user@example.com/a",
+            "https://evil.com@good.com/a",
+        ):
+            with self.subTest(raw=raw):
+                with self.assertRaises(watch_state.WatchError) as caught:
+                    watch_state.canonicalize_url(raw)
+                self.assertEqual(caught.exception.code, "invalid_url")
+        code, out = register(self.wd, self.lane_token, "https://user:pass@example.com/a")
         self.assertEqual((code, out["code"]), (1, "invalid_url"))
         self.assertEqual(extract_rows(self.wd), [])
 
@@ -380,6 +419,95 @@ class TestSealingFaults(LaneCase):
         snapshot = zlib.decompress(after[0][7])
         self.assertEqual(snapshot, b"original bytes")
         self.assertNotEqual(snapshot, read_bytes(late))
+
+    def test_expired_lease_stops_the_filesystem_phase(self):
+        self.register_files([b"alpha bytes"])
+        real_begin = watch_state._begin_sealing
+
+        def expire_after_txn_a(*args, **kwargs):
+            outcome = real_begin(*args, **kwargs)
+            os.environ["WATCH_STATE_NOW"] = FAR_FUTURE   # the lease window closes
+            return outcome
+
+        with env(WATCH_STATE_NOW=None):
+            with mock.patch.object(watch_state, "_begin_sealing", expire_after_txn_a):
+                code, out = self.seal()
+
+        self.assertEqual((code, out["code"]), (1, "lease_expired"))
+        self.assertEqual(lane_row(self.wd, self.lane_id)[0], "sealing")
+        # nothing on disk moved: a fenced-out run must not reshape the lane
+        self.assertTrue(os.path.isdir(self.incoming))
+        self.assertFalse(os.path.exists(self.sealed))
+
+        code, out = self.seal()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["lanes"][self.lane_id], "sealed")
+
+    def test_expired_lease_stops_the_seal_before_it_commits(self):
+        self.register_files([b"alpha bytes"])
+        real_complete = watch_state._complete_pending_quarantines
+
+        def expire_mid_reconcile(*args, **kwargs):
+            os.environ["WATCH_STATE_NOW"] = FAR_FUTURE   # expires during the fs phase
+            return real_complete(*args, **kwargs)
+
+        with env(WATCH_STATE_NOW=None):
+            with mock.patch.object(
+                watch_state, "_complete_pending_quarantines", expire_mid_reconcile
+            ):
+                code, out = self.seal()
+
+        self.assertEqual((code, out["code"]), (1, "lease_expired"))
+        self.assertEqual(lane_row(self.wd, self.lane_id)[0], "sealing")
+        self.assertIsNone(by_handle(self.wd, "x1")[7])       # no snapshot committed
+        self.assertEqual(by_handle(self.wd, "x1")[3], "registered")
+
+        code, out = self.seal()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["lanes"][self.lane_id], "sealed")
+        self.assertEqual(zlib.decompress(by_handle(self.wd, "x1")[7]), b"alpha bytes")
+
+    def test_rename_lost_to_a_concurrent_pass_is_reabsorbed(self):
+        self.register_files([b"alpha bytes"])
+        real_rename = os.rename
+        raced = []
+
+        def racing_rename(source, destination, *args, **kwargs):
+            if not raced and source == self.incoming:
+                raced.append(True)
+                real_rename(source, destination)         # the other pass wins
+                raise FileNotFoundError(2, "No such file or directory", source)
+            return real_rename(source, destination, *args, **kwargs)
+
+        with mock.patch.object(watch_state.os, "rename", racing_rename):
+            code, out = self.seal()
+
+        self.assertEqual(code, 0, out)
+        self.assertTrue(raced)
+        self.assertEqual(zlib.decompress(by_handle(self.wd, "x1")[7]), b"alpha bytes")
+        self.assertEqual([r for r in extract_rows(self.wd) if r[3] == "quarantined"], [])
+
+    def test_stale_both_exist_read_invents_no_artifact(self):
+        self.register_files([b"alpha bytes"])
+        self.seal(fault="seal_after_rename")     # lane sealing, incoming already moved
+        real_is_real_dir = watch_state._is_real_dir
+        stale = []
+
+        def stale_probe(path):
+            # The first look at the (already renamed away) incoming directory
+            # answers from a read taken before the other pass finished.
+            if path == self.incoming and not stale:
+                stale.append(True)
+                return True
+            return real_is_real_dir(path)
+
+        with mock.patch.object(watch_state, "_is_real_dir", stale_probe):
+            code, out = self.seal()
+
+        self.assertEqual(code, 0, out)
+        self.assertTrue(stale)
+        self.assertEqual([r for r in extract_rows(self.wd) if r[3] == "quarantined"], [])
+        self.assertEqual(zlib.decompress(by_handle(self.wd, "x1")[7]), b"alpha bytes")
 
     def test_recovery_needs_no_lane_token(self):
         bodies = self._run_to_registered()
@@ -613,14 +741,6 @@ class TestQuarantine(LaneCase):
 # ------------------------------------------------------------------
 
 class TestCleanup(LaneCase):
-    def _quarantine_one(self, body=b"unregistered bytes", now=None):
-        """Seal the lane with one unregistered artifact; returns its row."""
-        write_file(os.path.join(self.incoming, "surprise.md"), body)
-        code, out = self.seal(now=now)
-        self.assertEqual(code, 0, out)
-        row = [r for r in extract_rows(self.wd) if r[3] == "quarantined"][0]
-        return row
-
     def test_expired_bytes_deleted_metadata_retained(self):
         row = self._quarantine_one(now=SEAL_AT)
         path = os.path.join(self.quarantine, row[8])
@@ -717,6 +837,91 @@ class TestCleanup(LaneCase):
         self.assertEqual(run_cleanup(self.wd, now=PAST_RETENTION)["deleted"], 1)
         self.assertFalse(os.path.exists(path))
 
+    def test_leftover_source_bytes_are_reclaimable(self):
+        # Crash between the snapshot commit and the source deletion: the lane
+        # is sealed and the plaintext is still on disk.
+        self.register_files([b"alpha bytes"])
+        with mock.patch.object(watch_state, "_remove_snapshotted_source", lambda path: None):
+            code, out = self.seal(now=SEAL_AT)
+        self.assertEqual(code, 0, out)
+        leftover = os.path.join(self.sealed, "extract-1.md")
+        self.assertEqual(read_bytes(leftover), b"alpha bytes")
+        set_run_status(self.wd, self.cycle_id, "finalized")
+
+        conn = watch_state.open_db(self.wd)
+        try:
+            with env(WATCH_STATE_NOW=PAST_RETENTION):
+                pending = watch_state.pending_cleanup(conn, self.wd)
+        finally:
+            conn.close()
+        self.assertEqual(pending["artifacts"], 1)
+        self.assertEqual(pending["reclaimable_bytes"], len(b"alpha bytes"))
+
+        self.assertEqual(run_cleanup(self.wd, now=PAST_RETENTION)["deleted"], 1)
+        self.assertFalse(os.path.exists(leftover))
+        # the immutable snapshot is untouched by any of it
+        self.assertEqual(zlib.decompress(by_handle(self.wd, "x1")[7]), b"alpha bytes")
+
+    def test_one_unreclaimable_artifact_does_not_block_the_rest(self):
+        first = self._reclaimable_artifact()
+        second = add_cycle(self.wd, "topic-one", self.topic_id, self.run_id, self.run_token)
+        write_file(os.path.join(second["incoming"], "surprise.md"), b"second artifact")
+        code, out = ingest(
+            self.wd, self.run_token, second["cycle_id"],
+            f"{second['lane_id']}=joined_success", now=SEAL_LATER,
+        )
+        self.assertEqual(code, 0, out)
+        set_run_status(self.wd, second["cycle_id"], "finalized")
+        newest = [r for r in extract_rows(self.wd) if r[3] == "quarantined"][-1]
+        second_path = os.path.join(
+            watch_state.quarantine_dir(self.wd, "topic-one", second["cycle_id"]), newest[8]
+        )
+        self.assertTrue(os.path.exists(first) and os.path.exists(second_path))
+
+        real_remove = os.remove
+
+        def deny_the_first(path, *args, **kwargs):
+            if path == first:
+                raise PermissionError(13, "Permission denied")
+            return real_remove(path, *args, **kwargs)
+
+        with mock.patch.object(watch_state.os, "remove", deny_the_first):
+            result = run_cleanup(self.wd, now=PAST_RETENTION)
+
+        # One artifact nobody can delete must not cost the workdir the rest of
+        # its retention pass.
+        self.assertEqual(result["deleted"], 1)
+        self.assertEqual(len(result["errors"]), 1)
+        self.assertIn("Permission denied", result["errors"][0])
+        self.assertTrue(os.path.exists(first))
+        self.assertFalse(os.path.exists(second_path))
+
+    def test_adopt_token_is_rejected_before_anything_is_deleted(self):
+        path = self._reclaimable_artifact()
+        with env(WATCH_STATE_NOW=PAST_RETENTION, HERMES_CRON_TIMEOUT="0"):
+            code, out = run_cli("start-run", "--workdir", self.wd, "--adopt-token", "0" * 32)
+        self.assertEqual((code, out["code"]), (1, "stale_token"))
+        self.assertTrue(os.path.exists(path))
+
+    def test_recovery_runs_before_cleanup_in_the_same_pass(self):
+        # Reclaimed by the size rule, not the age rule: re-sealing a lane
+        # restamps sealed_at, which is the retention clock.
+        row = self._quarantine_one()
+        path = os.path.join(self.quarantine, row[8])
+        set_run_status(self.wd, self.cycle_id, "abandoned")
+        set_seal_state(self.wd, self.lane_id, "sealing")     # crashed mid-seal
+        self._activate_topic_for_start_run()
+
+        with mock.patch.object(watch_state, "CLEANUP_MAX_BYTES", 1):
+            with env(HERMES_CRON_TIMEOUT="0"):
+                code, out = run_cli("start-run", "--workdir", self.wd)
+
+        self.assertEqual(code, 0, out)
+        # Sealing the lane is what makes its expired artifact eligible, so the
+        # order (resume, then clean) is visible in one pass.
+        self.assertEqual(lane_row(self.wd, self.lane_id)[0], "sealed")
+        self.assertFalse(os.path.exists(path))
+
     def test_status_reports_pending_cleanup_without_mutating(self):
         row = self._quarantine_one(now=SEAL_AT)
         set_run_status(self.wd, self.cycle_id, "finalized")
@@ -739,18 +944,85 @@ class TestCleanup(LaneCase):
         self.register_files([b"alpha bytes"])
         self.seal(fault="seal_after_db_sealing", now=SEAL_AT)
         set_run_status(self.wd, self.cycle_id, "abandoned")
-        conn = watch_state.open_db(self.wd)
-        try:
-            conn.execute("UPDATE topics SET lifecycle = 'active' WHERE id = ?", (self.topic_id,))
-            conn.execute("DELETE FROM leases")
-        finally:
-            conn.close()
+        self._activate_topic_for_start_run()
 
         with env(WATCH_STATE_NOW=PAST_RETENTION, HERMES_CRON_TIMEOUT="0"):
             code, out = run_cli("start-run", "--workdir", self.wd)
         self.assertEqual(code, 0, out)
         self.assertEqual(out["status"], "started")
         self.assertEqual(lane_row(self.wd, self.lane_id)[0], "sealed")
+
+
+# ------------------------------------------------------------------
+# Housekeeping never fails the command it rides on
+# ------------------------------------------------------------------
+
+def _deny(*args, **kwargs):
+    raise PermissionError(13, "Permission denied")
+
+
+class TestHousekeeping(LaneCase):
+    def test_cleanup_failure_still_starts_the_run(self):
+        path = self._reclaimable_artifact("abandoned")
+        self._activate_topic_for_start_run()
+
+        with mock.patch.object(watch_state.os, "remove", _deny):
+            with env(WATCH_STATE_NOW=PAST_RETENTION, HERMES_CRON_TIMEOUT="0"):
+                code, out = run_cli("start-run", "--workdir", self.wd)
+
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["status"], "started")
+        self.assertTrue(out["housekeeping_errors"])
+        self.assertIn("Permission denied", out["housekeeping_errors"][0])
+        self.assertTrue(os.path.exists(path))
+
+    def test_cleanup_failure_preserves_the_finalize_payload(self):
+        # An over-cap artifact is reclaimable immediately, so this needs no
+        # clock movement -- and finalize-run still holds a live lease.
+        self._quarantine_one()
+
+        with mock.patch.object(watch_state, "CLEANUP_MAX_BYTES", 1):
+            with mock.patch.object(watch_state.os, "remove", _deny):
+                code, out = run_cli(
+                    "finalize-run", "--workdir", self.wd, "--run-token", self.run_token
+                )
+
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["status"], "finalized")
+        self.assertEqual(out["response_mode"], "report")
+        self.assertIn("response_text", out)
+        self.assertIsNotNone(out["digest_path"])
+        self.assertTrue(out["housekeeping_errors"])
+        # and the retry that would otherwise be needed is not: the run is done
+        code, retry = run_cli("finalize-run", "--workdir", self.wd, "--run-token", self.run_token)
+        self.assertEqual((code, retry["code"]), (1, "already_finalized"))
+
+    def test_resume_failure_is_reported_not_raised(self):
+        self.register_files([b"alpha bytes"])
+        self.seal(fault="seal_after_db_sealing")       # lane stuck in 'sealing'
+
+        with mock.patch.object(watch_state.os, "rename", _deny):
+            code, out = run_cli(
+                "finalize-run", "--workdir", self.wd, "--run-token", self.run_token
+            )
+
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["status"], "finalized")
+        self.assertTrue(any("resume lane" in message for message in out["housekeeping_errors"]))
+        self.assertEqual(lane_row(self.wd, self.lane_id)[0], "sealing")
+
+    def test_a_failed_start_run_always_gives_the_lease_back(self):
+        self._activate_topic_for_start_run()
+
+        def explode(*args, **kwargs):
+            raise RuntimeError("housekeeping exploded")
+
+        with mock.patch.object(watch_state, "_housekeeping", explode):
+            with env(HERMES_CRON_TIMEOUT="0"):
+                with self.assertRaises(RuntimeError):
+                    run_cli("start-run", "--workdir", self.wd)
+
+        self.assertIsNone(lease_row(self.wd))
 
 
 # ------------------------------------------------------------------

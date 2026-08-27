@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -1017,6 +1018,12 @@ def cmd_start_run(args: argparse.Namespace) -> dict:
             # returned rather than fencing it out (spec section 8.1).
             run_token = args.adopt_token
             lifecycle = "pending"
+            # Housekeeping below DELETES bytes, so an adopted token proves
+            # itself before any of it runs -- a stranger's token must not be
+            # able to trigger retention on someone else's workdir. The
+            # authoritative check still happens inside the mutating
+            # transaction; this one only refuses early.
+            require_run_token(conn, run_token)
         else:
             try:
                 _, run_token, _ = acquire_lease(conn, "run", timeout + LEASE_MARGIN_SECONDS)
@@ -1026,66 +1033,82 @@ def cmd_start_run(args: argparse.Namespace) -> dict:
                 raise
             lifecycle = "active"
 
-        # Token-bearing recovery, before this pass does any work of its own:
-        # finish sealing whatever a crashed run left mid-flight, then reclaim
-        # expired cycle artifacts (spec section 4). Both are idempotent, and
-        # they run here rather than after the cycle transaction so that even a
-        # refused pass (no topic to run) still performs the recovery.
-        resume_sealing_lanes(conn, workdir)
-        cleanup(conn, workdir)
-
-        conn.execute("BEGIN IMMEDIATE")
         try:
-            lease = require_run_token(conn, run_token)
-            run_id, epoch = lease["run_id"], lease["epoch"]
-            if args.child_timeout is not None:
-                set_setting(conn, "child_timeout_seconds", timeout)
-            if adopted:
-                # An adopted bootstrap lease was taken by topic --action=begin
-                # some time earlier; start-run restores its window (spec 5.1).
-                # The non-adopted branch just took a fresh one.
-                renew_lease(conn, run_token)
-
-            resume_pending(conn)
-
-            topic = _select_topic(conn, lifecycle)
-            if topic is None:
-                raise WatchError(f"no {lifecycle} topic to run", code="no_topic")
-            topic_id, slug, question, summary = topic
-            if not SLUG_PATTERN.match(slug):
-                raise WatchError(f"topic slug is not a safe path component: {slug!r}", code="invalid_slug")
-
-            if adopted:
-                cycle_id, lane_id, lane_token = _adopt_cycle(conn, topic_id)
-            else:
-                cycle_id, lane_id, lane_token = create_cycle(
-                    conn, topic_id, run_id, run_token, args.scheduler_execution_id
-                )
-            incoming = incoming_dir(workdir, slug, cycle_id, lane_id)
-            # Always re-assert the directory, even on the adopted path: the
-            # call is idempotent, and an adopted run must still find the
-            # directory topic --action=begin created for it (spec section 8.1).
-            _makedirs_0700(incoming)
+            return _start_run_body(conn, workdir, args, run_token, adopted, lifecycle, timeout)
         except BaseException:
-            conn.execute("ROLLBACK")
+            # Anything at all between taking the lease and returning gives it
+            # back: a refusal such as 'no_topic', a filesystem error, a
+            # takeover -- none of them may leave the workdir locked for the
+            # rest of the lease window. An adopted lease belongs to
+            # topic --action=begin, which releases it through finalize-run.
             if not adopted:
-                _release_failed_start(conn, run_token)
+                try:
+                    _release_failed_start(conn, run_token)
+                except (OSError, sqlite3.Error):
+                    pass                      # the lease expires on its own
             raise
-        conn.execute("COMMIT")
-
-        lane = {"lane_id": lane_id, "lane_token": lane_token, "incoming_dir": incoming}
-        return {
-            "status": "started",
-            "run_id": run_id,
-            "run_token": run_token,
-            "epoch": epoch,
-            "topic": {"id": topic_id, "slug": slug, "question": question},
-            "cycle_id": cycle_id,
-            "lane": lane,
-            "brief": _build_brief(conn, topic_id, question, summary, lane),
-        }
     finally:
         conn.close()
+
+
+def _start_run_body(conn, workdir, args, run_token, adopted, lifecycle, timeout) -> dict:
+    """Everything start-run does once it holds an authorized token."""
+    # Token-bearing recovery, before this pass does any work of its own, so
+    # that even a refused pass (no topic to run) still performs it. Best
+    # effort: housekeeping never fails the run it rides on (spec section 4).
+    housekeeping = _housekeeping(conn, workdir)
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        lease = require_run_token(conn, run_token)
+        run_id, epoch = lease["run_id"], lease["epoch"]
+        if args.child_timeout is not None:
+            set_setting(conn, "child_timeout_seconds", timeout)
+        if adopted:
+            # An adopted bootstrap lease was taken by topic --action=begin
+            # some time earlier; start-run restores its window (spec 5.1).
+            # The non-adopted branch just took a fresh one.
+            renew_lease(conn, run_token)
+
+        resume_pending(conn)
+
+        topic = _select_topic(conn, lifecycle)
+        if topic is None:
+            raise WatchError(f"no {lifecycle} topic to run", code="no_topic")
+        topic_id, slug, question, summary = topic
+        if not SLUG_PATTERN.match(slug):
+            raise WatchError(f"topic slug is not a safe path component: {slug!r}", code="invalid_slug")
+
+        if adopted:
+            cycle_id, lane_id, lane_token = _adopt_cycle(conn, topic_id)
+        else:
+            cycle_id, lane_id, lane_token = create_cycle(
+                conn, topic_id, run_id, run_token, args.scheduler_execution_id
+            )
+        incoming = incoming_dir(workdir, slug, cycle_id, lane_id)
+        # Always re-assert the directory, even on the adopted path: the
+        # call is idempotent, and an adopted run must still find the
+        # directory topic --action=begin created for it (spec section 8.1).
+        _makedirs_0700(incoming)
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+
+    lane = {"lane_id": lane_id, "lane_token": lane_token, "incoming_dir": incoming}
+    result = {
+    "status": "started",
+    "run_id": run_id,
+    "run_token": run_token,
+    "epoch": epoch,
+    "topic": {"id": topic_id, "slug": slug, "question": question},
+    "cycle_id": cycle_id,
+    "lane": lane,
+    "brief": _build_brief(conn, topic_id, question, summary, lane),
+    }
+    if housekeeping:
+        result["housekeeping_errors"] = housekeeping
+    return result
 
 
 def _write_digest(conn: sqlite3.Connection, workdir: str, run_id: str, cycle_id: int, timestamp: str):
@@ -1180,10 +1203,13 @@ def cmd_finalize_run(args: argparse.Namespace) -> dict:
         conn.execute("COMMIT")
 
         # The run is terminal now, so this pass can both finish any lane left
-        # mid-seal and reclaim the artifacts the cycle just retired
-        # (spec section 4: resume sealing before cleanup, never the reverse).
-        resume_sealing_lanes(conn, workdir)
-        cleanup(conn, workdir)
+        # mid-seal and reclaim the artifacts the cycle just retired. Best
+        # effort by design: the digest is already committed, and losing the
+        # reply to a housekeeping error would strand the caller -- a retry
+        # would only be told the run is already finalized.
+        housekeeping = _housekeeping(conn, workdir)
+        if housekeeping:
+            result["housekeeping_errors"] = housekeeping
         return result
     finally:
         conn.close()
@@ -1528,13 +1554,17 @@ def canonicalize_url(url: str) -> str:
         )
     if not host:
         raise WatchError("url has no host", code="invalid_url")
+    if parts.netloc.rpartition("@")[0]:
+        # Credentials are refused outright rather than canonicalized. Keeping
+        # them would leak a secret into rendered views and the digest, and
+        # 'https://evil.com@good.com' would otherwise register as a source
+        # distinct from 'https://good.com' while resolving to the same host --
+        # a dedup split the child controls.
+        raise WatchError("url must not carry credentials or userinfo", code="invalid_url")
 
     netloc = f"[{host}]" if ":" in host else host
     if port is not None and port != (80 if scheme == "http" else 443):
         netloc = f"{netloc}:{port}"
-    userinfo = parts.netloc.rpartition("@")[0]
-    if userinfo:
-        netloc = f"{userinfo}@{netloc}"
     return urllib.parse.urlunsplit((scheme, netloc, parts.path, parts.query, ""))
 
 
@@ -1771,6 +1801,21 @@ def _complete_pending_quarantines(conn: sqlite3.Connection, lane: dict, workdir:
 # Sealing: state machine
 # ------------------------------------------------------------
 
+def _reauthorize(conn: sqlite3.Connection, run_token) -> None:
+    """Re-check a caller's run token part-way through a multi-step seal.
+
+    Sealing spans several transactions with filesystem work in between, so the
+    authorization that opened it can go stale while it runs: the lease can
+    expire, or a takeover can fence this epoch out. Callers that HAVE a token
+    (ingest-extracts) are re-checked at each step, inside the transaction they
+    are about to write. Token-free recovery (start-run / finalize-run resuming
+    a crashed seal) passes None and is authorized by its own command instead --
+    that path exists precisely because no child token survives the crash.
+    """
+    if run_token is not None:
+        require_run_token(conn, run_token)
+
+
 def _begin_sealing(conn: sqlite3.Connection, run_token: str, lane_id: str, join_status: str) -> bool:
     """Transaction A: open -> sealing.
 
@@ -1874,7 +1919,9 @@ def _remove_snapshotted_source(path: str) -> None:
         pass
 
 
-def _seal_joined(conn: sqlite3.Connection, lane: dict, workdir: str, sealed: str, expected: list) -> None:
+def _seal_joined(
+    conn: sqlite3.Connection, lane: dict, workdir: str, sealed: str, expected: list, run_token=None
+) -> None:
     """Scan a joined lane rather than trusting its registrations.
 
     A regular non-symlink file whose exact name is expected is validated and
@@ -1914,6 +1961,7 @@ def _seal_joined(conn: sqlite3.Connection, lane: dict, workdir: str, sealed: str
     now = now_iso()
     conn.execute("BEGIN IMMEDIATE")
     try:
+        _reauthorize(conn, run_token)
         for row_id, _, data, size in snapshots:
             conn.execute(
                 "UPDATE cycle_extracts SET state = 'snapshotted', reason = NULL, size_bytes = ?,"
@@ -1941,7 +1989,9 @@ def _seal_joined(conn: sqlite3.Connection, lane: dict, workdir: str, sealed: str
         _remove_snapshotted_source(path)
 
 
-def _seal_unjoined(conn: sqlite3.Connection, lane: dict, sealed: str, expected: list) -> None:
+def _seal_unjoined(
+    conn: sqlite3.Connection, lane: dict, sealed: str, expected: list, run_token=None
+) -> None:
     """An unjoined lane yields no evidence at all.
 
     Nothing is read and nothing is snapshotted: every registered extract
@@ -1963,6 +2013,7 @@ def _seal_unjoined(conn: sqlite3.Connection, lane: dict, sealed: str, expected: 
     now = now_iso()
     conn.execute("BEGIN IMMEDIATE")
     try:
+        _reauthorize(conn, run_token)
         for name, row_id in pending.items():
             if name in present:
                 conn.execute(
@@ -1994,7 +2045,50 @@ def _seal_unjoined(conn: sqlite3.Connection, lane: dict, sealed: str, expected: 
     conn.execute("COMMIT")
 
 
-def reconcile_lane(conn: sqlite3.Connection, workdir: str, lane) -> bool:
+# rename() races another pass that is reconciling the same lane: the source
+# vanished under us, or the destination appeared. Both mean the other pass got
+# there first, so the answer is to re-read the filesystem, never to fail.
+_RENAME_RACE_ERRNOS = frozenset({errno.ENOTEMPTY, errno.EEXIST, errno.ENOTDIR})
+
+
+def _reconcile_directories(
+    conn: sqlite3.Connection, lane: dict, workdir: str, incoming: str, sealed: str
+) -> None:
+    """Move the lane directory to its sealed location (spec section 4).
+
+    Source only renames, destination only continues, both quarantines the
+    unexpected source, neither leaves the expected files to be recorded
+    missing. Every branch re-reads the filesystem immediately before acting on
+    it: a probe taken a few microseconds earlier can already be stale if
+    another pass is reconciling the same lane, and acting on the stale read
+    would either fail the command or invent a quarantined artifact that forces
+    a clean cycle to 'partial'.
+    """
+    lane_id = lane["lane_id"]
+    for _ in range(3):
+        if not _is_real_dir(incoming):
+            return                                    # nothing to move
+        if _is_real_dir(sealed):
+            if not _is_real_dir(incoming):
+                return                                # the race resolved itself
+            _quarantine_artifact(
+                conn, lane, workdir, filename=f"incoming/{lane_id}", reason="unexpected_source_dir"
+            )
+            return
+        _makedirs_0700(os.path.dirname(sealed))
+        try:
+            os.rename(incoming, sealed)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if exc.errno not in _RENAME_RACE_ERRNOS:
+                raise
+            continue
+        _fault("seal_after_rename")
+        return
+
+
+def reconcile_lane(conn: sqlite3.Connection, workdir: str, lane, run_token=None) -> bool:
     """Drive one sealing lane to a terminal state, idempotently.
 
     Safe to call any number of times and from anywhere -- ingest-extracts, or
@@ -2008,6 +2102,11 @@ def reconcile_lane(conn: sqlite3.Connection, workdir: str, lane) -> bool:
     """
     if lane is None or lane["seal_state"] != "sealing":
         return False
+
+    # Nothing on the filesystem moves before the caller is re-authorized: a
+    # fenced or expired run must not still be renaming and quarantining a lane
+    # a newer run may already own.
+    _reauthorize(conn, run_token)
 
     slug, cycle_id, lane_id = lane["slug"], lane["cycle_id"], lane["lane_id"]
     incoming = incoming_dir(workdir, slug, cycle_id, lane_id)
@@ -2026,33 +2125,19 @@ def reconcile_lane(conn: sqlite3.Connection, workdir: str, lane) -> bool:
                 conn, lane, workdir, filename=f"{label}/{lane_id}", reason="unexpected_artifact"
             )
 
-    source, destination = _is_real_dir(incoming), _is_real_dir(sealed)
-    if source and not destination:
-        _makedirs_0700(os.path.dirname(sealed))
-        os.rename(incoming, sealed)
-        _fault("seal_after_rename")
-    elif source and destination:
-        _quarantine_artifact(
-            conn, lane, workdir, filename=f"incoming/{lane_id}", reason="unexpected_source_dir"
-        )
+    _reconcile_directories(conn, lane, workdir, incoming, sealed)
 
     # Snapshotting is the privileged branch, so it takes the positive test:
     # anything other than an explicitly reported success is treated as an
     # unjoined lane and yields no evidence.
     if lane["join_status"] == "joined_success":
-        _seal_joined(conn, lane, workdir, sealed, expected)
+        _seal_joined(conn, lane, workdir, sealed, expected, run_token)
     else:
-        _seal_unjoined(conn, lane, sealed, expected)
+        _seal_unjoined(conn, lane, sealed, expected, run_token)
     return True
 
 
-def resume_sealing_lanes(conn: sqlite3.Connection, workdir: str, cycle_id=None) -> int:
-    """Reconcile every lane a crash left in 'sealing'.
-
-    Runs outside any transaction (reconcile_lane manages its own) and takes no
-    token: this is the recovery entry point for ingest-extracts, start-run,
-    and finalize-run alike.
-    """
+def _sealing_lane_ids(conn: sqlite3.Connection, cycle_id=None) -> list:
     if cycle_id is None:
         rows = conn.execute(
             "SELECT lane_id FROM cycle_lanes WHERE seal_state = 'sealing' ORDER BY rowid"
@@ -2063,7 +2148,55 @@ def resume_sealing_lanes(conn: sqlite3.Connection, workdir: str, cycle_id=None) 
             " ORDER BY rowid",
             (cycle_id,),
         ).fetchall()
-    return sum(1 for (lane_id,) in rows if reconcile_lane(conn, workdir, _load_lane(conn, lane_id)))
+    return [lane_id for (lane_id,) in rows]
+
+
+def resume_sealing_lanes(conn: sqlite3.Connection, workdir: str, cycle_id=None, run_token=None) -> int:
+    """Reconcile every lane a crash left in 'sealing'.
+
+    Runs outside any transaction (reconcile_lane manages its own). `run_token`
+    is optional because the whole point of the recovery path is that no child
+    token survives a crash; ingest-extracts passes its run token so a fenced
+    run stops mid-seal, and this is where the seal MUST fail loudly rather than
+    report a lane it did not actually finish.
+    """
+    return sum(
+        1
+        for lane_id in _sealing_lane_ids(conn, cycle_id)
+        if reconcile_lane(conn, workdir, _load_lane(conn, lane_id), run_token)
+    )
+
+
+# Errors housekeeping absorbs. WatchFault is deliberately NOT here: it is the
+# test harness's crash simulator, and swallowing it would hide the very crashes
+# the recovery path exists to survive.
+_HOUSEKEEPING_ERRORS = (OSError, WatchError, sqlite3.Error)
+
+
+def _housekeeping(conn: sqlite3.Connection, workdir: str) -> list:
+    """Resume crashed seals, then reclaim expired artifacts -- best effort.
+
+    Both are maintenance the current command performs on the workdir's behalf,
+    not work the caller asked for, so neither may fail it: a permission error
+    while deleting a week-old quarantined file must not cost start-run its
+    lease or finalize-run its digest reply. Failures are collected per lane and
+    per artifact and reported as `housekeeping_errors` in the command's JSON.
+
+    Order is fixed by spec section 4: resume sealing before cleanup, never the
+    reverse, so a lane that just reached a terminal state is eligible in the
+    same pass.
+    """
+    errors = []
+    for lane_id in _sealing_lane_ids(conn):
+        try:
+            reconcile_lane(conn, workdir, _load_lane(conn, lane_id))
+        except _HOUSEKEEPING_ERRORS as exc:
+            errors.append(f"resume lane {lane_id}: {exc}")
+    try:
+        errors.extend(cleanup(conn, workdir)["errors"])
+    except _HOUSEKEEPING_ERRORS as exc:
+        errors.append(f"cleanup: {exc}")
+    return errors
 
 
 # ------------------------------------------------------------
@@ -2149,7 +2282,7 @@ def cmd_ingest_extracts(args: argparse.Namespace) -> dict:
             raise
         conn.execute("COMMIT")
 
-        resume_sealing_lanes(conn, workdir, args.cycle)
+        resume_sealing_lanes(conn, workdir, args.cycle, token)
 
         for lane_id, join_status in requested.items():
             lane = _load_lane(conn, lane_id)
@@ -2163,7 +2296,7 @@ def cmd_ingest_extracts(args: argparse.Namespace) -> dict:
                 continue
             _begin_sealing(conn, token, lane_id, join_status)
             _fault("seal_after_db_sealing")
-            reconcile_lane(conn, workdir, _load_lane(conn, lane_id))
+            reconcile_lane(conn, workdir, _load_lane(conn, lane_id), token)
 
         return _ingest_report(conn, args.cycle)
     finally:
@@ -2232,6 +2365,25 @@ def _cleanup_units(conn: sqlite3.Connection, workdir: str) -> list:
             }
         )
 
+    # A joined lane's directory is empty by construction once its snapshots are
+    # committed and their sources deleted. Anything still in there is a
+    # leftover from a crash in that window: already snapshotted, never
+    # readmissible, and otherwise reclaimable by no path at all.
+    for lane_id, sealed_at, slug, cycle_id in conn.execute(
+        "SELECT l.lane_id, l.sealed_at, t.slug, c.id FROM cycle_lanes l"
+        " JOIN cycles c ON c.id = l.cycle_id JOIN topics t ON t.id = c.topic_id"
+        " WHERE l.seal_state = 'sealed'"
+        f"   AND c.run_status IN ({TERMINAL_RUN_STATUSES_SQL})"
+    ).fetchall():
+        if not SLUG_PATTERN.match(slug):
+            continue
+        directory = sealed_dir(workdir, slug, cycle_id, lane_id)
+        if not _is_real_dir(directory):
+            continue
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                units.append({"row_id": None, "path": entry.path, "at": sealed_at})
+
     units = [unit for unit in units if os.path.lexists(unit["path"])]
     for unit in units:
         unit["bytes"] = _path_bytes(unit["path"])
@@ -2291,19 +2443,26 @@ def cleanup(conn: sqlite3.Connection, workdir: str) -> dict:
     """
     units = _cleanup_units(conn, workdir)
     delete, keep = _cleanup_plan(units, now_iso())
-    reclaimed = 0
+    reclaimed, deleted, errors = 0, 0, []
     for unit in delete:
-        if unit["row_id"] is not None:
-            conn.execute(
-                "UPDATE cycle_extracts SET size_bytes = ? WHERE id = ? AND size_bytes IS NULL",
-                (unit["bytes"], unit["row_id"]),
-            )
-        if _delete_unit(workdir, unit):
-            reclaimed += unit["bytes"]
+        # Per unit, so one unreadable artifact cannot cost the workdir the rest
+        # of its retention pass -- or cost the command cleanup is riding on.
+        try:
+            if unit["row_id"] is not None:
+                conn.execute(
+                    "UPDATE cycle_extracts SET size_bytes = ? WHERE id = ? AND size_bytes IS NULL",
+                    (unit["bytes"], unit["row_id"]),
+                )
+            if _delete_unit(workdir, unit):
+                reclaimed += unit["bytes"]
+            deleted += 1
+        except (OSError, WatchError, sqlite3.Error) as exc:
+            errors.append(f"cleanup {unit['path']}: {exc}")
     return {
-        "deleted": len(delete),
+        "deleted": deleted,
         "bytes_reclaimed": reclaimed,
         "retained_bytes": sum(unit["bytes"] for unit in keep),
+        "errors": errors,
     }
 
 
