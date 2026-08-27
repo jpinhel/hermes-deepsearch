@@ -15,19 +15,22 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import hashlib
 import json
 import os
 import platform
 import re
+import secrets
 import sqlite3
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 # ============================================================
 # Constants / errors
 # ============================================================
 
 DB_FILENAME = "state.sqlite3"
+DEFAULT_WORKDIR = "./deepsearch-watch"
 SCHEMA_VERSION = 1
 
 # Filesystem type names (lowercase) that Watch mode is allowed to run on.
@@ -48,6 +51,21 @@ SUPPORTED_FILESYSTEMS = {
 
 MIN_CHILD_TIMEOUT_SECONDS = 30
 MAX_CHILD_TIMEOUT_SECONDS = 1200
+
+# Lease geometry (spec sections 5.1 and 7). The lease window is the child
+# timeout T plus dispatch/validation margin; the deadline is absolute and
+# immutable for the life of the lease.
+LEASE_MARGIN_SECONDS = 600
+LEASE_DEADLINE_SECONDS = 3600
+
+# Bounded brief handed to the discovery child (spec section 10).
+BRIEF_SUMMARY_TOKENS = 400
+BRIEF_MAX_FACTS = 30
+BRIEF_FACT_TOKENS = 3000
+DISCOVERY_EXTRACT_CAP = 3
+
+# Topic slugs become path components under the workdir root (spec section 9).
+SLUG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
 # Kept short in tests via an explicit override; production callers use this
 # default when probing real local-disk locking semantics.
@@ -98,6 +116,22 @@ def _fault(name: str) -> None:
     """
     if os.environ.get(_FAULT_ENV_VAR) == name:
         raise WatchFault(name)
+
+
+def estimate_tokens(text: str) -> int:
+    """Conservative helper-side token estimate: ceil(UTF-8 characters / 3).
+
+    The helper has no model tokenizer, so every budget in spec section 10 is
+    enforced with this single estimate.
+    """
+    return (len(text) + 2) // 3
+
+
+def _truncate_tokens(text: str, max_tokens: int) -> str:
+    """Cut text down to at most max_tokens under estimate_tokens()."""
+    if estimate_tokens(text) <= max_tokens:
+        return text
+    return text[: max_tokens * 3]
 
 
 # ============================================================
@@ -295,6 +329,10 @@ CREATE TABLE cycles (
   run_id TEXT NOT NULL,
   scheduler_execution_id TEXT,
   lease_epoch INTEGER NOT NULL,
+  run_token_hash TEXT,                       -- sha256 of this run's token; lets
+                                             -- finalize-run recognise its own
+                                             -- already-terminal run after the
+                                             -- lease row has been cleared
   run_status TEXT NOT NULL DEFAULT 'running'
     CHECK (run_status IN ('running','finalized','failed','abandoned')),
   health TEXT CHECK (health IN ('complete','partial','failed','skipped')),
@@ -497,6 +535,27 @@ def _nearest_existing_ancestor(path: str) -> str:
     return current
 
 
+def _resolve_workdir(path: str) -> str:
+    """Turn a --workdir argument into the canonical resolved workdir root.
+
+    Absolute, symlink-free (checked before resolving, see
+    _reject_symlinked_path), then normalized with realpath.
+    """
+    absolute = os.path.abspath(path)
+    _reject_symlinked_path(absolute)
+    return os.path.realpath(absolute)
+
+
+def _require_valid_child_timeout(value: int) -> int:
+    """Watch mode requires a finite 30 <= T <= 1200 (spec section 7)."""
+    if not (MIN_CHILD_TIMEOUT_SECONDS <= value <= MAX_CHILD_TIMEOUT_SECONDS):
+        raise WatchError(
+            f"--child-timeout must be between {MIN_CHILD_TIMEOUT_SECONDS} and {MAX_CHILD_TIMEOUT_SECONDS} seconds",
+            code="invalid_child_timeout",
+        )
+    return value
+
+
 def _init_existing_schema(workdir: str) -> dict:
     """init on a workdir that already has a database: read-only no-op on a
     current schema; refusal on an unrecognized one. No migration logic
@@ -522,11 +581,7 @@ def _init_existing_schema(workdir: str) -> dict:
 
 
 def cmd_init(args: argparse.Namespace) -> dict:
-    workdir_input = os.path.abspath(args.workdir)
-    _reject_symlinked_path(workdir_input)
-    # No symlinks in the path at this point, so resolving is safe and just
-    # normalizes to the canonical "resolved workdir root" the spec requires.
-    workdir = os.path.realpath(workdir_input)
+    workdir = _resolve_workdir(args.workdir)
 
     probe_target = workdir if os.path.isdir(workdir) else _nearest_existing_ancestor(workdir)
     fstype = classify_filesystem(probe_target)
@@ -542,11 +597,7 @@ def cmd_init(args: argparse.Namespace) -> dict:
             "--child-timeout is required when creating a new workdir",
             code="missing_child_timeout",
         )
-    if not (MIN_CHILD_TIMEOUT_SECONDS <= args.child_timeout <= MAX_CHILD_TIMEOUT_SECONDS):
-        raise WatchError(
-            f"--child-timeout must be between {MIN_CHILD_TIMEOUT_SECONDS} and {MAX_CHILD_TIMEOUT_SECONDS} seconds",
-            code="invalid_child_timeout",
-        )
+    _require_valid_child_timeout(args.child_timeout)
 
     _makedirs_0700(workdir)
 
@@ -588,8 +639,414 @@ def cmd_init(args: argparse.Namespace) -> dict:
 
 
 # ============================================================
-# Lease (added by a later task)
+# Lease
 # ============================================================
+# A lease with fencing, not an OS lock (spec section 5.1): one singleton row,
+# a monotonic epoch that invalidates every older run, a renewable window, and
+# an immutable absolute deadline. Tokens live only in the caller's response;
+# the database stores their sha256.
+
+_LEASE_COLUMNS = ("kind", "epoch", "run_id", "token_hash", "heartbeat_at", "expires_at", "deadline_at")
+
+
+def get_setting(conn: sqlite3.Connection, key: str, default=None):
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return default if row is None else row[0]
+
+
+def set_setting(conn: sqlite3.Connection, key: str, value) -> None:
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?, ?)"
+        " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, str(value)),
+    )
+
+
+def _new_token() -> str:
+    """A fresh 128-bit secret rendered as 32 hex characters."""
+    return secrets.token_hex(16)
+
+
+def _hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _add_seconds(timestamp: str, seconds: int) -> str:
+    return (parse_iso(timestamp) + timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _read_lease(conn: sqlite3.Connection):
+    row = conn.execute(
+        f"SELECT {', '.join(_LEASE_COLUMNS)} FROM leases WHERE id = 1"
+    ).fetchone()
+    return None if row is None else dict(zip(_LEASE_COLUMNS, row))
+
+
+def _lease_is_expired(lease: dict, now: str) -> bool:
+    moment = parse_iso(now)
+    return moment >= parse_iso(lease["expires_at"]) or moment >= parse_iso(lease["deadline_at"])
+
+
+def child_timeout_seconds(conn: sqlite3.Connection) -> int:
+    return int(get_setting(conn, "child_timeout_seconds", str(MIN_CHILD_TIMEOUT_SECONDS)))
+
+
+def acquire_lease(conn: sqlite3.Connection, kind: str, window_s: int):
+    """Take the singleton lease under BEGIN IMMEDIATE.
+
+    Refuses (code 'lease_held') while an unexpired lease exists, so competing
+    callers serialize on SQLite's write lock rather than on a filesystem
+    convention. Bumps and persists the fencing epoch, then copies it onto the
+    lease row. Returns (run_id, token, epoch); the clear token is returned
+    once and never stored.
+    """
+    now = now_iso()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        existing = _read_lease(conn)
+        if existing is not None and not _lease_is_expired(existing, now):
+            raise WatchError(
+                f"another run holds the lease until {existing['expires_at']}",
+                code="lease_held",
+            )
+        epoch = int(get_setting(conn, "fencing_epoch", "0")) + 1
+        set_setting(conn, "fencing_epoch", epoch)
+        run_id = _new_token()
+        token = _new_token()
+        conn.execute(
+            "INSERT OR REPLACE INTO leases"
+            " (id, kind, epoch, run_id, token_hash, heartbeat_at, expires_at, deadline_at)"
+            " VALUES (1, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                kind,
+                epoch,
+                run_id,
+                _hash_token(token),
+                now,
+                _add_seconds(now, window_s),
+                _add_seconds(now, LEASE_DEADLINE_SECONDS),
+            ),
+        )
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+    return run_id, token, epoch
+
+
+def require_run_token(conn: sqlite3.Connection, token: str) -> dict:
+    """Authorize a parent-state mutation, inside the CALLER'S transaction.
+
+    Every check runs against the same snapshot as the write it guards, so a
+    takeover cannot slip between authorization and mutation. Refuses with
+    'stale_token' (no matching lease), 'fenced' (a newer epoch exists), or
+    'lease_expired' (window or absolute deadline passed -- an expired owner
+    fails even before anyone takes over). Returns the lease row.
+    """
+    lease = _read_lease(conn)
+    if lease is None or not secrets.compare_digest(lease["token_hash"], _hash_token(token)):
+        raise WatchError("run token does not match the current lease", code="stale_token")
+
+    current_epoch = int(get_setting(conn, "fencing_epoch", "0"))
+    if lease["epoch"] != current_epoch:
+        raise WatchError(
+            f"run token is fenced: lease epoch {lease['epoch']}, current epoch {current_epoch}",
+            code="fenced",
+        )
+
+    now = now_iso()
+    if _lease_is_expired(lease, now):
+        raise WatchError(
+            f"lease expired at {min(lease['expires_at'], lease['deadline_at'])}",
+            code="lease_expired",
+        )
+    return lease
+
+
+def renew_lease(conn: sqlite3.Connection, token: str) -> str:
+    """Restore the full T + margin window, never past the immutable deadline.
+
+    Runs inside the caller's transaction like require_run_token. Watch has no
+    standalone heartbeat command: renewal rides along with start-run,
+    ingestion, and commit (spec section 7).
+    """
+    lease = require_run_token(conn, token)
+    now = now_iso()
+    candidate = _add_seconds(now, child_timeout_seconds(conn) + LEASE_MARGIN_SECONDS)
+    deadline = lease["deadline_at"]
+    expires = candidate if parse_iso(candidate) < parse_iso(deadline) else deadline
+    conn.execute("UPDATE leases SET heartbeat_at = ?, expires_at = ? WHERE id = 1", (now, expires))
+    return expires
+
+
+def _clear_lease(conn: sqlite3.Connection, token_hash: str) -> None:
+    """Drop the singleton lease, but only when it is still the caller's."""
+    conn.execute("DELETE FROM leases WHERE id = 1 AND token_hash = ?", (token_hash,))
+
+
+def resume_pending(conn: sqlite3.Connection) -> int:
+    """Mark cycles left 'running' by a fenced-out epoch as 'abandoned'.
+
+    Runs inside the caller's transaction. A crashed run never learns its own
+    outcome, so the next run records the abandonment rather than inventing a
+    delivery result (spec section 5.3). Task 4 extends this with lane
+    reconciliation for a crashed seal.
+    """
+    epoch = int(get_setting(conn, "fencing_epoch", "0"))
+    cursor = conn.execute(
+        "UPDATE cycles SET run_status = 'abandoned' WHERE run_status = 'running' AND lease_epoch < ?",
+        (epoch,),
+    )
+    return cursor.rowcount
+
+
+# ============================================================
+# Run (start-run / finalize-run)
+# ============================================================
+
+def _select_topic(conn: sqlite3.Connection, lifecycle: str):
+    """Phase 1 runs exactly one topic per pass (spec section 12.1)."""
+    return conn.execute(
+        "SELECT id, slug, question, summary FROM topics WHERE lifecycle = ? ORDER BY id LIMIT 1",
+        (lifecycle,),
+    ).fetchone()
+
+
+def _build_brief(conn: sqlite3.Connection, topic_id: int, question: str, summary: str, lane: dict) -> dict:
+    """Bounded discovery brief: 400-token Summary, at most 30 active facts and
+    3,000 fact tokens, truncated at a fact boundary (spec section 10).
+
+    `lane` is repeated here so the brief is a self-contained child payload.
+    """
+    rows = conn.execute(
+        "SELECT id, proposition, text, scope, effective_from, effective_to FROM facts"
+        " WHERE topic_id = ? AND status = 'active' ORDER BY id",
+        (topic_id,),
+    ).fetchall()
+
+    facts = []
+    spent = 0
+    truncated = False
+    for fact_id, proposition, text, scope, effective_from, effective_to in rows:
+        cost = estimate_tokens(proposition + text + scope)
+        if len(facts) >= BRIEF_MAX_FACTS or spent + cost > BRIEF_FACT_TOKENS:
+            truncated = True
+            break
+        spent += cost
+        facts.append(
+            {
+                "id": fact_id,
+                "proposition": proposition,
+                "text": text,
+                "scope": scope,
+                "effective_from": effective_from,
+                "effective_to": effective_to,
+            }
+        )
+
+    return {
+        "question": question,
+        "summary": _truncate_tokens(summary, BRIEF_SUMMARY_TOKENS),
+        "facts": facts,
+        "candidates_truncated": truncated,
+        "extract_cap": DISCOVERY_EXTRACT_CAP,
+        "lane": lane,
+    }
+
+
+def _release_failed_start(conn: sqlite3.Connection, token: str) -> None:
+    """Give the lease back after a start-run that mutated nothing else.
+
+    A refusal such as 'no_topic' must not leave the workdir locked for the
+    rest of the lease window.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _clear_lease(conn, _hash_token(token))
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+
+
+def cmd_start_run(args: argparse.Namespace) -> dict:
+    workdir = _resolve_workdir(args.workdir)
+    conn = open_db(workdir)
+    try:
+        timeout = child_timeout_seconds(conn)
+        if args.child_timeout is not None:
+            timeout = _require_valid_child_timeout(args.child_timeout)
+
+        # Checked before anything is written: an incompatible watchdog takes
+        # no lease and starts no delegation (spec section 7).
+        warning = check_cron_watchdog(timeout)
+        if warning is not None:
+            return {"status": "refused_config", "warning": warning}
+
+        adopted = bool(args.adopt_token)
+        if adopted:
+            # Pending-topic bootstrap: reuse the exact token topic --action=begin
+            # returned rather than fencing it out (spec section 8.1).
+            run_token = args.adopt_token
+            lifecycle = "pending"
+        else:
+            try:
+                _, run_token, _ = acquire_lease(conn, "run", timeout + LEASE_MARGIN_SECONDS)
+            except WatchError as exc:
+                if exc.code == "lease_held":
+                    return {"status": "skipped_overlap"}
+                raise
+            lifecycle = "active"
+
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            lease = require_run_token(conn, run_token)
+            run_id, epoch = lease["run_id"], lease["epoch"]
+            if args.child_timeout is not None:
+                set_setting(conn, "child_timeout_seconds", timeout)
+
+            resume_pending(conn)
+
+            topic = _select_topic(conn, lifecycle)
+            if topic is None:
+                raise WatchError(f"no {lifecycle} topic to run", code="no_topic")
+            topic_id, slug, question, summary = topic
+            if not SLUG_PATTERN.match(slug):
+                raise WatchError(f"topic slug is not a safe path component: {slug!r}", code="invalid_slug")
+
+            now = now_iso()
+            cycle_id = conn.execute(
+                "INSERT INTO cycles (topic_id, run_id, scheduler_execution_id,"
+                " lease_epoch, run_token_hash, run_status, started_at)"
+                " VALUES (?, ?, ?, ?, ?, 'running', ?)",
+                (topic_id, run_id, args.scheduler_execution_id, epoch, _hash_token(run_token), now),
+            ).lastrowid
+
+            lane_id = secrets.token_hex(8)
+            lane_token = _new_token()
+            conn.execute(
+                "INSERT INTO cycle_lanes (lane_id, cycle_id, kind, token_hash) VALUES (?, ?, 'discovery', ?)",
+                (lane_id, cycle_id, _hash_token(lane_token)),
+            )
+            incoming_dir = os.path.join(
+                workdir, "topics", slug, "cycles", str(cycle_id), "incoming", lane_id
+            )
+            _makedirs_0700(incoming_dir)
+        except BaseException:
+            conn.execute("ROLLBACK")
+            if not adopted:
+                _release_failed_start(conn, run_token)
+            raise
+        conn.execute("COMMIT")
+
+        lane = {"lane_id": lane_id, "lane_token": lane_token, "incoming_dir": incoming_dir}
+        return {
+            "status": "started",
+            "run_id": run_id,
+            "run_token": run_token,
+            "epoch": epoch,
+            "topic": {"id": topic_id, "slug": slug, "question": question},
+            "cycle_id": cycle_id,
+            "lane": lane,
+            "brief": _build_brief(conn, topic_id, question, summary, lane),
+        }
+    finally:
+        conn.close()
+
+
+def _write_digest(conn: sqlite3.Connection, workdir: str, run_id: str, cycle_id: int, timestamp: str):
+    """Render runs/<run-id>/digest.md from this cycle's committed findings.
+
+    Returns (absolute path, sha256 of the file bytes, body). The body is what
+    the agent returns verbatim as its response in report mode.
+    """
+    rows = conn.execute(
+        "SELECT display_label, summary_line FROM cycle_findings WHERE cycle_id = ? ORDER BY id",
+        (cycle_id,),
+    ).fetchall()
+    if rows:
+        body = "\n".join(f"- [{label}] {line}" for label, line in rows)
+    else:
+        body = "No reportable findings."
+    content = f"# Watch digest {run_id}\n\nGenerated {timestamp}\n\n{body}\n".encode("utf-8")
+
+    directory = os.path.join(workdir, "runs", run_id)
+    _makedirs_0700(directory)
+    path = os.path.join(directory, "digest.md")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, FILE_MODE)
+    try:
+        os.write(fd, content)
+    finally:
+        os.close(fd)
+    os.chmod(path, FILE_MODE)
+    return path, hashlib.sha256(content).hexdigest(), body
+
+
+def cmd_finalize_run(args: argparse.Namespace) -> dict:
+    workdir = _resolve_workdir(args.workdir)
+    conn = open_db(workdir)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            token_hash = _hash_token(args.run_token)
+            # Looked up by token hash rather than through the lease, so a
+            # repeat call still resolves its own run after the lease is gone.
+            row = conn.execute(
+                "SELECT id, run_id, run_status, health, research_outcome FROM cycles"
+                " WHERE run_token_hash = ? ORDER BY id DESC LIMIT 1",
+                (token_hash,),
+            ).fetchone()
+            if row is not None and row[2] in ("finalized", "failed"):
+                raise WatchError(f"run {row[1]} is already {row[2]}", code="already_finalized")
+
+            lease = require_run_token(conn, args.run_token)
+            now = now_iso()
+
+            if args.failed:
+                # A failed bootstrap (topic --action=begin, then an aborted
+                # initialization) has a lease but no cycle yet, and still has
+                # to give the lease back (spec section 8.1).
+                run_id = lease["run_id"] if row is None else row[1]
+                if row is not None:
+                    conn.execute(
+                        "UPDATE cycles SET run_status = 'failed', finished_at = ? WHERE id = ?",
+                        (now, row[0]),
+                    )
+                result = {
+                    "status": "failed",
+                    "digest_path": None,
+                    "response_mode": "report",
+                    "response_text": f"Watch run {run_id} failed before finalization; no digest was written.",
+                }
+            else:
+                if row is None:
+                    raise WatchError("this run has no cycle to finalize", code="no_cycle")
+                cycle_id, run_id, _, health, research_outcome = row
+                digest_path, digest_hash, body = _write_digest(conn, workdir, run_id, cycle_id, now)
+                conn.execute(
+                    "UPDATE cycles SET run_status = 'finalized', finished_at = ?,"
+                    " digest_path = ?, digest_hash = ? WHERE id = ?",
+                    (now, digest_path, digest_hash, cycle_id),
+                )
+                # [SILENT] is earned, not assumed: it needs a healthy quiet
+                # cycle AND a delivery preflight that came back ok (section 6).
+                silent = args.preflight == "ok" and health == "complete" and research_outcome == "quiet"
+                result = {
+                    "status": "finalized",
+                    "digest_path": digest_path,
+                    "response_mode": "silent" if silent else "report",
+                    "response_text": "" if silent else body,
+                }
+
+            _clear_lease(conn, token_hash)
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
+        return result
+    finally:
+        conn.close()
+
 
 # ============================================================
 # Topic (added by a later task)
@@ -608,8 +1065,37 @@ def cmd_init(args: argparse.Namespace) -> dict:
 # ============================================================
 
 # ============================================================
-# Cron / preflight / status (added by a later task)
+# Cron / preflight / status
 # ============================================================
+
+CRON_WATCHDOG_ENV_VAR = "HERMES_CRON_TIMEOUT"
+DEFAULT_CRON_WATCHDOG_SECONDS = 600
+
+
+def check_cron_watchdog(timeout_s: int):
+    """Return None when Hermes's cron inactivity watchdog can cover a child
+    timeout of T seconds, or a user-visible warning string when it cannot.
+
+    Hermes v0.19.1 semantics: HERMES_CRON_TIMEOUT missing or non-integer means
+    600 seconds, 0 means unlimited. Watch requires H == 0 or H >= T (spec
+    section 7). This is rechecked at runtime, not just at setup, because an
+    interactive shell and the gateway service may inherit different
+    environments.
+    """
+    raw = os.environ.get(CRON_WATCHDOG_ENV_VAR)
+    try:
+        watchdog = int(raw)
+    except (TypeError, ValueError):
+        watchdog = DEFAULT_CRON_WATCHDOG_SECONDS
+    if watchdog == 0 or watchdog >= timeout_s:
+        return None
+    return (
+        f"Hermes cron inactivity watchdog is {watchdog}s, shorter than the {timeout_s}s "
+        f"delegation child timeout, so a delegated child would be killed mid-run. "
+        f"Set {CRON_WATCHDOG_ENV_VAR}=0 or at least {timeout_s} for the service that runs "
+        f"the cron job, or lower the child timeout. No research ran and no state changed."
+    )
+
 
 # ============================================================
 # CLI dispatch
@@ -629,18 +1115,34 @@ def _build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     p_init = subparsers.add_parser("init")
-    p_init.add_argument("--workdir", default="./deepsearch-watch")
+    p_init.add_argument("--workdir", default=DEFAULT_WORKDIR)
     p_init.add_argument("--child-timeout", type=int, default=None)
 
+    p_start_run = subparsers.add_parser("start-run")
+    p_start_run.add_argument("--workdir", default=DEFAULT_WORKDIR)
+    p_start_run.add_argument("--scheduler-execution-id", default=None)
+    p_start_run.add_argument("--adopt-token", default=None)
+    p_start_run.add_argument("--child-timeout", type=int, default=None)
+
+    p_finalize_run = subparsers.add_parser("finalize-run")
+    p_finalize_run.add_argument("--workdir", default=DEFAULT_WORKDIR)
+    p_finalize_run.add_argument("--run-token", required=True)
+    p_finalize_run.add_argument("--failed", action="store_true")
+    # Task 6 replaces this flag's caller with the real delivery-preflight
+    # command; the conservative default keeps [SILENT] out of reach until then.
+    p_finalize_run.add_argument("--preflight", choices=("ok", "failed", "unknown"), default="unknown")
+
     # Later tasks add subparsers here: topic, cron, delivery-preflight,
-    # start-run, register-extract, ingest-extracts, candidate-context,
-    # apply-cycle, finalize-run, status. Unknown commands stay a usage error.
+    # register-extract, ingest-extracts, candidate-context, apply-cycle,
+    # status. Unknown commands stay a usage error.
 
     return parser
 
 
 _COMMANDS = {
     "init": cmd_init,
+    "start-run": cmd_start_run,
+    "finalize-run": cmd_finalize_run,
 }
 
 
