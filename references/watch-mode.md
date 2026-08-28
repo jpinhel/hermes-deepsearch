@@ -159,6 +159,13 @@ If setup fails before step 6: `topic --action=abort --run-token <token>
 --topic <id>`, then `finalize-run --run-token <token> --failed`. No cron job
 is created, and the workdir is clean for a retry.
 
+If the lease expires first — a long pause anywhere in steps 3 to 5 — that
+token is dead and both of those commands need it, so the topic is stuck
+`pending`. The way out is `/deepsearch unwatch <topic>`: `topic
+--action=remove` takes a lease of its own, `cron --action=clear` answers
+`not_registered` because no job was ever created, and the workdir is clean for
+a fresh `watch`.
+
 ## `/deepsearch watch-all` — the scheduled pass
 
 The cron entry point. Valid to run by hand for testing. Never create or modify
@@ -332,7 +339,10 @@ a cron job here.
 
 7. **`apply-cycle --run-token <token> --cycle <id>`.** One transaction: all of
    it or none of it. Returns `status` (`applied` | `noop`), `findings`,
-   `health`, `research_outcome`, and `render`. A candidate whose `handle` does
+   `health`, `research_outcome`, `render`, and — on `applied` only —
+   `citations`, a `{candidate_id: [n, ...]}` map of the citation numbers the
+   helper assigned to each committed finding. Read it if you want to know
+   which marks it rendered; you never write those marks yourself. A candidate whose `handle` does
    not resolve to a snapshotted extract is kept as quarantine metadata and
    forces `partial + inconclusive` — that is visible and retryable, not a
    failure to hide. If `render: "stale"`, just continue: `finalize-run` heals
@@ -347,6 +357,10 @@ a cron job here.
    applied (`code: cycle_not_applied`): run step 7 first, or finalize
    `--failed` when the pass genuinely has nothing to adjudicate. The refusal
    keeps your lease, so either way is still open.
+
+   A `housekeeping_errors` key may appear here too, for the same best-effort
+   reason as in step 2 — recovery and retention ride along with the command.
+   The digest is already committed when they run; the run is valid.
 
    **Your final response is `response_text`, verbatim, or `[SILENT]` if and
    only if `response_mode == "silent"`.** Add nothing, summarize nothing,
@@ -372,7 +386,10 @@ Report from its JSON:
   delivery failed.
 - `pending_cleanup`: `artifacts` and `bytes` retained, plus
   `reclaimable_artifacts` and `reclaimable_bytes` — how much of that the
-  7-day / 50-MiB rule would release. Reporting it reclaims nothing.
+  7-day / 50-MiB rule would release. Reporting it reclaims nothing. It is
+  `null` when the accounting itself failed, and a `housekeeping_errors` key
+  then says why: the count is unknown, not zero, and the rest of the report
+  still stands.
 
 ## `/deepsearch unwatch <topic>`
 
@@ -393,6 +410,12 @@ Destructive: it deletes the topic, its facts, its sources, and its files.
 
 Step 6 is refused while the cron registration is anything but `none`
 (`code: cron_still_registered`) — the order above is the only correct one.
+
+If the lease expires between steps 3 and 6, the token is dead but the
+`removing` intent is persisted: `cron --action=begin` returns a fresh
+maintenance token that resumes exactly that intent, and the remaining steps
+run under it. It resumes a persisted intent and nothing else — with none, it
+answers `code: no_intent`.
 
 ## Outcome model
 

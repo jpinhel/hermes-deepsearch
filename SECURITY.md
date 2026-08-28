@@ -26,8 +26,11 @@ defers, and the delivery limitation that comes with it.
 
 - **Code surface**: Python standard library only, no dependencies. Its only
   subprocess calls are the read-only `hermes cron list` and `hermes cron runs`
-  used by delivery preflight, launched as an argument list with no shell and
-  no inherited stdin. Fetched text is never executed and never interpolated
+  — `cron runs` for delivery preflight, `cron list` for preflight and for
+  reconciling the cron registration against what is actually scheduled —
+  launched as an argument list with no shell and no inherited stdin. The
+  helper creates and removes no cron job itself; it names one for the agent to
+  act on. Fetched text is never executed and never interpolated
   into a command.
 - **Data at rest**: the extracted text of every cited page is cached inside
   `deepsearch-watch/state.sqlite3`, compressed but not encrypted, together
