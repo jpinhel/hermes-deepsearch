@@ -1108,10 +1108,75 @@ class TestHousekeeping(LaneCase):
 
         with mock.patch.object(watch_state, "_housekeeping", explode):
             with env(HERMES_CRON_TIMEOUT="0"):
-                with self.assertRaises(RuntimeError):
-                    run_cli("start-run", "--workdir", self.wd)
+                code, out = run_cli("start-run", "--workdir", self.wd)
 
+        # An unexpected exception is still ONE JSON object on stdout: the
+        # caller is a cron agent that can only read JSON (spec section 9).
+        self.assertEqual((code, out["code"]), (1, "internal"))
+        self.assertIn("RuntimeError", out["error"])
         self.assertIsNone(lease_row(self.wd))
+
+
+# ------------------------------------------------------------------
+# No command may lose its reply to an unexpected exception
+# ------------------------------------------------------------------
+
+class TestCorruptTimestamp(LaneCase):
+    """One unparseable `cycle_lanes.sealed_at` used to crash three commands.
+
+    It reaches _cleanup_plan() through every retention path, and the ValueError
+    it raises is not a WatchError: `status` and `start-run` died with a
+    traceback and an empty stdout, and `finalize-run` died AFTER its commit --
+    the run was finalized, its payload was lost, and the retry could only be
+    told `already_finalized`.
+    """
+
+    def _corrupt(self, run_status="finalized"):
+        row = self._quarantine_one(now=SEAL_AT)
+        set_run_status(self.wd, self.cycle_id, run_status)
+        conn = watch_state.open_db(self.wd)
+        try:
+            conn.execute(
+                "UPDATE cycle_lanes SET sealed_at = 'garbage' WHERE lane_id = ?", (self.lane_id,)
+            )
+        finally:
+            conn.close()
+        return os.path.join(self.quarantine, row[8])
+
+    def test_status_still_answers(self):
+        self._corrupt()
+        with env(WATCH_STATE_NOW=PAST_RETENTION):
+            code, out = run_cli("status", "--workdir", self.wd)
+        self.assertEqual(code, 0, out)
+        # The half status can still compute is the half that matters here.
+        self.assertEqual([topic["slug"] for topic in out["topics"]], ["topic-one"])
+        self.assertIsNone(out["pending_cleanup"])
+        self.assertTrue(any("ValueError" in message for message in out["housekeeping_errors"]))
+
+    def test_start_run_still_starts(self):
+        self._corrupt("abandoned")
+        self._activate_topic_for_start_run()
+        with env(WATCH_STATE_NOW=PAST_RETENTION, HERMES_CRON_TIMEOUT="0"):
+            code, out = run_cli("start-run", "--workdir", self.wd)
+        self.assertEqual((code, out["status"]), (0, "started"), msg=out)
+        self.assertTrue(any("ValueError" in message for message in out["housekeeping_errors"]))
+
+    def test_finalize_run_keeps_its_payload(self):
+        self._corrupt("running")
+        # Sealing at SEAL_AT renewed the lease against that same pinned clock,
+        # so finalize has to stay inside the window it just opened.
+        with env(WATCH_STATE_NOW=SEAL_LATER):
+            code, out = run_cli("finalize-run", "--workdir", self.wd, "--run-token", self.run_token)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["status"], "finalized")
+        self.assertIsNotNone(out["digest_path"])
+        self.assertTrue(os.path.exists(out["digest_path"]))
+        self.assertIn("response_text", out)
+        self.assertTrue(any("ValueError" in message for message in out["housekeeping_errors"]))
+        # The retry the crash used to force is exactly the one that cannot work.
+        with env(WATCH_STATE_NOW=SEAL_LATER):
+            code, retry = run_cli("finalize-run", "--workdir", self.wd, "--run-token", self.run_token)
+        self.assertEqual((code, retry["code"]), (1, "already_finalized"))
 
 
 # ------------------------------------------------------------------
