@@ -90,7 +90,10 @@ def add_facts(wd, topic_id, count, text="a durable observation about the topic")
 
 
 def add_findings(wd, cycle_id, pairs, belief_effect="new_fact"):
-    """Insert (display_label, summary_line) rows the way apply-cycle will."""
+    """Insert (display_label, summary_line) rows the way apply-cycle will --
+    which includes marking the cycle applied, since findings exist only
+    because a decisions.json was adjudicated and committed.
+    """
     conn = watch_state.open_db(wd)
     try:
         for label, line in pairs:
@@ -99,6 +102,7 @@ def add_findings(wd, cycle_id, pairs, belief_effect="new_fact"):
                 " VALUES (?, 'new_source', ?, ?, ?)",
                 (cycle_id, belief_effect, label, line),
             )
+        conn.execute("UPDATE cycles SET applied = 1 WHERE id = ?", (cycle_id,))
     finally:
         conn.close()
 
@@ -128,11 +132,28 @@ def begin_bootstrap(wd, topic_id, now):
     }
 
 
+def mark_applied(wd, cycle_id):
+    """Stand in for a committed apply-cycle.
+
+    finalize-run refuses a cycle nobody adjudicated (spec section 5.3), and
+    the fixtures below are about what finalize DOES with a cycle, not about
+    how that cycle came to be applied.
+    """
+    conn = watch_state.open_db(wd)
+    try:
+        conn.execute("UPDATE cycles SET applied = 1 WHERE id = ?", (cycle_id,))
+    finally:
+        conn.close()
+
+
 def set_cycle_outcome(wd, cycle_id, health, research_outcome):
+    """The outcome pair apply-cycle would have committed -- `applied` included,
+    since only a committed apply-cycle ever writes these two columns.
+    """
     conn = watch_state.open_db(wd)
     try:
         conn.execute(
-            "UPDATE cycles SET health = ?, research_outcome = ? WHERE id = ?",
+            "UPDATE cycles SET applied = 1, health = ?, research_outcome = ? WHERE id = ?",
             (health, research_outcome, cycle_id),
         )
     finally:
@@ -748,6 +769,7 @@ class TestStartRun(unittest.TestCase):
             wd = init_workdir(d)
             add_topic(wd)
             code, out = start_run(wd, "2026-08-27T10:00:00Z", "0", "--scheduler-execution-id", "e1")
+            mark_applied(wd, out["cycle_id"])       # applied, and nothing to report
             with env(WATCH_STATE_NOW="2026-08-27T10:12:00Z"):
                 code, final = run_cli(
                     "finalize-run", "--workdir", wd, "--run-token", out["run_token"], "--preflight", "ok"
@@ -811,6 +833,57 @@ class TestStartRun(unittest.TestCase):
             self.assertEqual(refused["code"], "no_cycle")
             self.assertFalse(os.path.exists(os.path.join(wd, "runs")))
             self.assertIsNotNone(lease_row(wd))
+
+    def test_finalize_refuses_a_cycle_that_was_never_applied(self):
+        # Skipping apply-cycle used to finalize the run anyway: a "No
+        # reportable findings." digest over snapshots nobody adjudicated, a
+        # cycle with NULL health, and no way back -- the lease was gone, so
+        # apply-cycle could never run.
+        with tempfile.TemporaryDirectory() as d:
+            wd = init_workdir(d)
+            add_topic(wd)
+            code, out = start_run(wd, "2026-08-27T10:00:00Z", "0", "--scheduler-execution-id", "e1")
+            self.assertEqual((code, out["status"]), (0, "started"), msg=out)
+
+            with env(WATCH_STATE_NOW="2026-08-27T10:12:00Z"):
+                code, refused = run_cli(
+                    "finalize-run", "--workdir", wd, "--run-token", out["run_token"],
+                    "--preflight", "ok",
+                )
+            self.assertEqual((code, refused["code"]), (1, "cycle_not_applied"))
+            # Refused means nothing happened: no digest, and the lease is still
+            # the caller's, so apply-cycle is still reachable.
+            self.assertFalse(os.path.exists(os.path.join(wd, "runs")))
+            self.assertIsNotNone(lease_row(wd))
+            self.assertEqual(
+                db_query(wd, "SELECT run_status FROM cycles WHERE id = ?", (out["cycle_id"],)),
+                [("running",)],
+            )
+
+            # Applied, the same call goes through.
+            mark_applied(wd, out["cycle_id"])
+            with env(WATCH_STATE_NOW="2026-08-27T10:13:00Z"):
+                code, final = run_cli(
+                    "finalize-run", "--workdir", wd, "--run-token", out["run_token"],
+                    "--preflight", "ok",
+                )
+            self.assertEqual((code, final["status"]), (0, "finalized"), msg=final)
+
+    def test_failed_finalize_accepts_a_cycle_that_was_never_applied(self):
+        # The other half of the rule: --failed is exactly the outcome for a
+        # pass that never got to adjudicate anything.
+        with tempfile.TemporaryDirectory() as d:
+            wd = init_workdir(d)
+            add_topic(wd)
+            code, out = start_run(wd, "2026-08-27T10:00:00Z", "0", "--scheduler-execution-id", "e1")
+            self.assertEqual((code, out["status"]), (0, "started"), msg=out)
+            with env(WATCH_STATE_NOW="2026-08-27T10:12:00Z"):
+                code, final = run_cli(
+                    "finalize-run", "--workdir", wd, "--run-token", out["run_token"],
+                    "--failed", "--preflight", "ok",
+                )
+            self.assertEqual((code, final["status"]), (0, "failed"), msg=final)
+            self.assertIsNone(lease_row(wd))
 
     def test_second_finalize_refused_already_finalized(self):
         with tempfile.TemporaryDirectory() as d:

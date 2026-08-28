@@ -18,7 +18,7 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 import watch_state
 
-from test_watch_state import db_query, env, init_workdir, lease_row, run_cli
+from test_watch_state import db_query, env, init_workdir, lease_row, mark_applied, run_cli
 
 _is_real_dir = watch_state._is_real_dir
 
@@ -532,6 +532,7 @@ class TestSealingFaults(LaneCase):
     def test_finalize_run_resumes_a_stuck_lane(self):
         bodies = self._run_to_registered()
         self.seal(fault="seal_after_db_sealing")
+        mark_applied(self.wd, self.cycle_id)
         code, out = run_cli("finalize-run", "--workdir", self.wd, "--run-token", self.run_token)
         self.assertEqual(code, 0, out)
         self._assert_converged(bodies)
@@ -1058,6 +1059,7 @@ class TestHousekeeping(LaneCase):
         # An over-cap artifact is reclaimable immediately, so this needs no
         # clock movement -- and finalize-run still holds a live lease.
         self._quarantine_one()
+        mark_applied(self.wd, self.cycle_id)
 
         with mock.patch.object(watch_state, "CLEANUP_MAX_BYTES", 1):
             with mock.patch.object(watch_state.os, "remove", _deny):
@@ -1078,6 +1080,7 @@ class TestHousekeeping(LaneCase):
     def test_resume_failure_is_reported_not_raised(self):
         self.register_files([b"alpha bytes"])
         self.seal(fault="seal_after_db_sealing")       # lane stuck in 'sealing'
+        mark_applied(self.wd, self.cycle_id)
 
         # Only the lane's sealing move is denied. finalize-run's own digest
         # write renames a temp file into runs/ (Task 6 made it atomic), and
@@ -1163,6 +1166,7 @@ class TestCorruptTimestamp(LaneCase):
 
     def test_finalize_run_keeps_its_payload(self):
         self._corrupt("running")
+        mark_applied(self.wd, self.cycle_id)
         # Sealing at SEAL_AT renewed the lease against that same pinned clock,
         # so finalize has to stay inside the window it just opened.
         with env(WATCH_STATE_NOW=SEAL_LATER):
