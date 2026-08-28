@@ -14,8 +14,15 @@ import watch_state
 
 
 def run_cli(*argv):
+    """One helper invocation, exactly as the agent makes it: argv in, exit code
+    plus the single stdout JSON object out.
+
+    stderr is swallowed because main() prints a traceback there for an
+    unexpected exception; the tests that provoke one assert on the JSON, and
+    the traceback would otherwise scroll through a passing suite.
+    """
     buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
+    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
         code = watch_state.main(list(argv))
     return code, json.loads(buf.getvalue())
 

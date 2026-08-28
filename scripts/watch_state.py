@@ -27,6 +27,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import traceback
 import unicodedata
 import urllib.parse
 import zlib
@@ -1322,8 +1323,10 @@ def cmd_finalize_run(args: argparse.Namespace) -> dict:
         if topic_id is not None:
             try:
                 ensure_views_fresh(conn, workdir, topic_id, cycle_id)
-            except (WatchError, OSError, sqlite3.Error):
-                pass
+            except WatchFault:
+                raise
+            except _HOUSEKEEPING_ERRORS:
+                pass                       # derived files; the digest is committed
 
         # The run is terminal now, so this pass can both finish any lane left
         # mid-seal and reclaim the artifacts the cycle just retired. Best
@@ -2283,10 +2286,21 @@ def resume_sealing_lanes(conn: sqlite3.Connection, workdir: str, cycle_id=None, 
     )
 
 
-# Errors housekeeping absorbs. WatchFault is deliberately NOT here: it is the
-# test harness's crash simulator, and swallowing it would hide the very crashes
-# the recovery path exists to survive.
-_HOUSEKEEPING_ERRORS = (OSError, WatchError, sqlite3.Error)
+# Errors housekeeping absorbs: ANY exception the maintenance work can raise.
+# The list used to be a tuple of the expected three, which left a corrupt
+# timestamp (ValueError out of parse_iso) or a stray TypeError free to kill the
+# command housekeeping was riding on -- after its commit, in finalize-run's
+# case. Best effort has to mean best effort. WatchFault is deliberately NOT
+# absorbed: it is the test harness's crash simulator, and swallowing it would
+# hide the very crashes the recovery path exists to survive.
+_HOUSEKEEPING_ERRORS = Exception
+
+
+def _housekeeping_error(label: str, exc: Exception) -> str:
+    """One collected best-effort failure, typed so the reader can tell a denied
+    unlink from a corrupt row without a traceback.
+    """
+    return f"{label}: {type(exc).__name__}: {exc}"
 
 
 def _housekeeping(conn: sqlite3.Connection, workdir: str) -> list:
@@ -2306,12 +2320,16 @@ def _housekeeping(conn: sqlite3.Connection, workdir: str) -> list:
     for lane_id in _sealing_lane_ids(conn):
         try:
             reconcile_lane(conn, workdir, _load_lane(conn, lane_id))
+        except WatchFault:
+            raise
         except _HOUSEKEEPING_ERRORS as exc:
-            errors.append(f"resume lane {lane_id}: {exc}")
+            errors.append(_housekeeping_error(f"resume lane {lane_id}", exc))
     try:
         errors.extend(cleanup(conn, workdir)["errors"])
+    except WatchFault:
+        raise
     except _HOUSEKEEPING_ERRORS as exc:
-        errors.append(f"cleanup: {exc}")
+        errors.append(_housekeeping_error("cleanup", exc))
     return errors
 
 
@@ -2577,8 +2595,10 @@ def cleanup(conn: sqlite3.Connection, workdir: str) -> dict:
             if _delete_unit(workdir, unit):
                 reclaimed += unit["bytes"]
             deleted += 1
-        except (OSError, WatchError, sqlite3.Error) as exc:
-            errors.append(f"cleanup {unit['path']}: {exc}")
+        except WatchFault:
+            raise
+        except _HOUSEKEEPING_ERRORS as exc:
+            errors.append(_housekeeping_error(f"cleanup {unit['path']}", exc))
     return {
         "deleted": deleted,
         "bytes_reclaimed": reclaimed,
@@ -4483,7 +4503,21 @@ def cmd_status(args: argparse.Namespace) -> dict:
     conn = open_db(workdir)
     try:
         fingerprint = _stored_fingerprint(conn)
-        return {
+        # Retention accounting walks the filesystem and reads stored
+        # timestamps, so it is the one part of this report that a corrupt row
+        # or an unreadable directory can take down. It is best effort like
+        # every other housekeeping read: the lease, cron, and topic state a
+        # troubleshooter came for still come back, and the null says plainly
+        # that the count is unknown rather than zero.
+        errors = []
+        try:
+            pending = pending_cleanup(conn, workdir)
+        except WatchFault:
+            raise
+        except _HOUSEKEEPING_ERRORS as exc:
+            pending = None
+            errors.append(_housekeeping_error("pending cleanup", exc))
+        report = {
             "topics": _status_topics(conn, workdir),
             "lease": _status_lease(conn),
             "cron": {
@@ -4496,8 +4530,11 @@ def cmd_status(args: argparse.Namespace) -> dict:
                 "verdict": get_setting(conn, "last_delivery_verdict", "unknown"),
                 "warning": get_setting(conn, "last_delivery_warning"),
             },
-            "pending_cleanup": pending_cleanup(conn, workdir),
+            "pending_cleanup": pending,
         }
+        if errors:
+            report["housekeeping_errors"] = errors
+        return report
     finally:
         conn.close()
 
@@ -4624,6 +4661,15 @@ def main(argv: list[str]) -> int:
     except WatchError as exc:
         print(json.dumps({"error": exc.message, "code": exc.code}))
         return exc.exit_code
+    except Exception as exc:                      # noqa: BLE001 - deliberate
+        # The caller is a scheduled agent that can only read JSON. An
+        # unexpected exception used to reach it as a traceback on stderr and
+        # nothing at all on stdout, which reads exactly like a command that
+        # never ran. It gets the same one-object contract as every refusal;
+        # the traceback still goes to stderr for a human.
+        traceback.print_exc()
+        print(json.dumps({"error": f"{type(exc).__name__}: {exc}", "code": "internal"}))
+        return 1
 
     print(json.dumps(result))
     return 0
