@@ -62,12 +62,14 @@ SUMMARY = "The island ferry route is watched for regulated fare and sailing chan
 # ------------------------------------------------------------------
 # The extracted pages, and the candidate each one supports
 # ------------------------------------------------------------------
-# A child_behavior entry is (url, page fixture). A page of None means the
-# child registered the URL and then wrote nothing, which seals `missing`.
+# A child_behavior entry is (url, page). A page fixture name is written
+# verbatim; literal bytes are written as given (b"" seals `invalid`); None
+# registers the URL and writes nothing at all, which seals `missing`.
 
 PAGE_A = (URL_A, "page-a.txt")
 PAGE_B = (URL_B, "page-b.txt")
 PAGE_C = (URL_C, "page-c.txt")
+EMPTY_PAGE = (URL_C, b"")
 
 # What the agent would classify out of each page. The quote is a verbatim
 # fragment of the fixture; summary_line carries NO [n] mark, because citations
@@ -258,7 +260,9 @@ def run_watch_pass(
             result.paths[registered["handle"]] = registered["path"]
             if page_name is not None:
                 with open(registered["path"], "wb") as handle:
-                    handle.write(page_bytes(page_name))
+                    handle.write(
+                        page_name if isinstance(page_name, bytes) else page_bytes(page_name)
+                    )
 
         # 4. Seal the lane against the status the cron batch reported.
         with env(WATCH_STATE_NOW=at(base + STEP_INGEST), WATCH_STATE_FAULT=ingest_fault):
@@ -398,6 +402,13 @@ def quiet(passing):
     """A complete pass that looked at a page and found nothing reportable."""
     url, _ = passing.child_behavior[0]
     return envelope(passing, [irrelevant("c1", passing.handles[url], url)])
+
+
+def optimistic(passing):
+    """No candidates, and the agent claiming a clean run. Whatever health the
+    pass records is then the helper's own reading of what the lanes did.
+    """
+    return envelope(passing, [], health="complete")
 
 
 def dispatched(passing):
@@ -834,6 +845,25 @@ class TestDispatchedResult(unittest.TestCase):
             self.assertEqual(recorded["health"], "partial")
             self.assertEqual(recorded["research_outcome"], "inconclusive")
 
+            # And the floor is the HELPER's, not the agent's: the same
+            # dispatched pass with decisions.json claiming a clean run still
+            # lands partial + inconclusive. health in decisions.json is a
+            # floor the agent can only lower (spec section 6).
+            optimistic_pass = run_watch_pass(
+                workdir, tmp, child_behavior=(), preflight_fixture="ok",
+                lane_status="unjoined", base=3000, decide=optimistic,
+            )
+            self.assertEqual(optimistic_pass.final_code, 0, msg=optimistic_pass.final)
+            self.assertEqual(optimistic_pass.decisions["health"], "complete")
+            self.assertEqual(
+                (optimistic_pass.applied["health"], optimistic_pass.applied["research_outcome"]),
+                ("partial", "inconclusive"),
+            )
+            self.assertEqual(
+                cycle_row(workdir, optimistic_pass.cycle_id)["health"], "partial"
+            )
+            self.assertEqual(counts(workdir), before)
+
             # The topic is retried on the next pass, and that one commits.
             self.assertEqual(
                 db_query(workdir, "SELECT lifecycle FROM topics WHERE id = ?",
@@ -851,6 +881,93 @@ class TestDispatchedResult(unittest.TestCase):
                 ("complete", "findings"),
             )
             self.assertEqual(counts(workdir)["facts"], before["facts"] + 1)
+
+
+# ------------------------------------------------------------------
+# Spec section 6: the execution-health matrix
+# ------------------------------------------------------------------
+
+class TestOutcomeMatrix(unittest.TestCase):
+    def test_outcome_matrix(self):
+        """The four lane shapes a Phase 1 pass can end in.
+
+        Every row writes decisions.json with health "complete", so what the
+        pass records is the helper's own reading of what the lanes did.
+        `failed` needs both halves of spec section 6 -- no lane produced valid
+        evidence AND execution errored -- and a degraded extract is the
+        evidence that a child attempted the work and it did not survive.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir, _, _ = bootstrap(tmp)
+            before = counts(workdir)
+
+            # Row 1 -- dispatched. The lane is discarded and nothing was ever
+            # registered: no child ran, so nothing errored.
+            row = run_watch_pass(
+                workdir, tmp, child_behavior=(), lane_status="unjoined",
+                base=2000, decide=optimistic,
+            )
+            self.assertEqual(row.final_code, 0, msg=row.final)
+            self.assertEqual(file_extracts(workdir, row.cycle_id), [])
+            self.assertEqual(
+                (row.applied["health"], row.applied["research_outcome"]),
+                ("partial", "inconclusive"),
+                msg="dispatched lane with nothing registered",
+            )
+
+            # Row 2 -- a child produced a file and the lane was still declared
+            # unjoined. Work was attempted and none of it survived.
+            row = run_watch_pass(
+                workdir, tmp, child_behavior=(PAGE_B,), lane_status="unjoined",
+                base=4000, decide=optimistic,
+            )
+            self.assertEqual(row.final_code, 0, msg=row.final)
+            self.assertEqual(
+                [(entry[0], entry[1], entry[2]) for entry in file_extracts(workdir, row.cycle_id)],
+                [("x1", "quarantined", "lane_unjoined")],
+            )
+            self.assertEqual(
+                (row.applied["health"], row.applied["research_outcome"]),
+                ("failed", "inconclusive"),
+                msg="unjoined lane over a produced file",
+            )
+
+            # Row 3 -- the lane joined and every extract it returned is
+            # invalid. Spec section 6: "Backend returned only invalid
+            # extracts: failed + inconclusive."
+            row = run_watch_pass(
+                workdir, tmp, child_behavior=(EMPTY_PAGE,), lane_status="joined_success",
+                base=6000, decide=optimistic,
+            )
+            self.assertEqual(row.final_code, 0, msg=row.final)
+            self.assertEqual(
+                [(entry[0], entry[1]) for entry in file_extracts(workdir, row.cycle_id)],
+                [("x1", "invalid")],
+            )
+            self.assertEqual(
+                (row.applied["health"], row.applied["research_outcome"]),
+                ("failed", "inconclusive"),
+                msg="joined lane whose only extract is invalid",
+            )
+            self.assertEqual(row.final["response_mode"], "report")
+
+            # Row 4 -- the lane joined and there was simply nothing worth
+            # extracting. A complete pass with nothing to say.
+            row = run_watch_pass(
+                workdir, tmp, child_behavior=(), lane_status="joined_success",
+                base=8000, decide=optimistic,
+            )
+            self.assertEqual(row.final_code, 0, msg=row.final)
+            self.assertEqual(file_extracts(workdir, row.cycle_id), [])
+            self.assertEqual(
+                (row.applied["health"], row.applied["research_outcome"]),
+                ("complete", "quiet"),
+                msg="joined lane with nothing extract-worthy",
+            )
+            self.assertEqual(row.final["response_mode"], "silent")
+
+            # Not one of the four rows touched canonical state.
+            self.assertEqual(counts(workdir), before)
 
 
 # ------------------------------------------------------------------
