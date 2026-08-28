@@ -1246,7 +1246,7 @@ def cmd_finalize_run(args: argparse.Namespace) -> dict:
             # Looked up by token hash rather than through the lease, so a
             # repeat call still resolves its own run after the lease is gone.
             row = conn.execute(
-                "SELECT id, run_id, run_status, health, research_outcome FROM cycles"
+                "SELECT id, run_id, run_status, health, research_outcome, applied FROM cycles"
                 " WHERE run_token_hash = ? ORDER BY id DESC LIMIT 1",
                 (token_hash,),
             ).fetchone()
@@ -1283,7 +1283,20 @@ def cmd_finalize_run(args: argparse.Namespace) -> dict:
             else:
                 if row is None:
                     raise WatchError("this run has no cycle to finalize", code="no_cycle")
-                cycle_id, run_id, _, health, research_outcome = row
+                cycle_id, run_id, _, health, research_outcome, applied = row
+                if not applied:
+                    # A digest is assembled from an ADJUDICATED cycle (spec
+                    # section 5.3). Finalizing before apply-cycle wrote a "No
+                    # reportable findings." digest over snapshots nobody had
+                    # judged, left health NULL, and closed the only door back:
+                    # the lease went with it, so apply-cycle could never run.
+                    # Refusing keeps the lease, so the retry is apply then
+                    # finalize -- or --failed, if the pass really has nothing.
+                    raise WatchError(
+                        f"cycle {cycle_id} has not been applied; run apply-cycle first,"
+                        " or finalize with --failed",
+                        code="cycle_not_applied",
+                    )
                 topic_id = conn.execute(
                     "SELECT topic_id FROM cycles WHERE id = ?", (cycle_id,)
                 ).fetchone()[0]

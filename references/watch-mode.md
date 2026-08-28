@@ -341,7 +341,10 @@ a cron job here.
 8. **`finalize-run --run-token <token>`.** Writes the immutable
    `runs/<run-id>/digest.md`, releases the lease, and returns `digest_path`,
    `delivery`, `response_mode`, `response_text`. Do not pass `--preflight`; the
-   helper runs the real probe itself.
+   helper runs the real probe itself. It refuses a cycle `apply-cycle` never
+   applied (`code: cycle_not_applied`): run step 7 first, or finalize
+   `--failed` when the pass genuinely has nothing to adjudicate. The refusal
+   keeps your lease, so either way is still open.
 
    **Your final response is `response_text`, verbatim, or `[SILENT]` if and
    only if `response_mode == "silent"`.** Add nothing, summarize nothing,
