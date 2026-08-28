@@ -145,6 +145,10 @@ def run_cleanup(wd, now=None):
         conn.close()
 
 
+def _path_size(path):
+    return os.lstat(path).st_size
+
+
 def snapshot_tree(root):
     """path -> (size, mtime_ns) for every entry under root, links included."""
     seen = {}
@@ -1118,6 +1122,71 @@ class TestHousekeeping(LaneCase):
         self.assertEqual((code, out["code"]), (1, "internal"))
         self.assertIn("RuntimeError", out["error"])
         self.assertIsNone(lease_row(self.wd))
+
+
+# ------------------------------------------------------------------
+# Out-of-root deletion fails closed
+# ------------------------------------------------------------------
+
+class TestOutOfRootDeletion(LaneCase):
+    """Every byte the helper deletes sits under a path it generated itself,
+    and both deletion paths re-check that the RESOLVED path is still inside
+    the resolved workdir root before unlinking anything. One symlinked parent
+    is all it takes for a generated path to resolve somewhere else, so the
+    check is tested by making exactly that happen.
+    """
+
+    def _escapes(self, target, outside):
+        """os.path.realpath, except that `target` resolves outside the root."""
+        real = os.path.realpath
+
+        def fake(path, *args, **kwargs):
+            if os.path.abspath(path) == os.path.abspath(target):
+                return outside
+            return real(path, *args, **kwargs)
+
+        return fake
+
+    def test_delete_unit_refuses_a_unit_outside_the_root(self):
+        row = self._quarantine_one(now=SEAL_AT)
+        path = os.path.join(self.quarantine, row[8])
+        unit = {"row_id": row[0], "path": path, "at": SEAL_AT, "bytes": _path_size(path)}
+
+        with mock.patch.object(
+            watch_state.os.path, "realpath", self._escapes(path, "/elsewhere/loot")
+        ):
+            with self.assertRaises(watch_state.WatchError) as caught:
+                watch_state._delete_unit(self.wd, unit)
+        self.assertEqual(caught.exception.code, "unsafe_path")
+        self.assertTrue(os.path.exists(path))
+
+    def test_cleanup_records_the_refusal_and_keeps_the_bytes(self):
+        row = self._quarantine_one(now=SEAL_AT)
+        path = os.path.join(self.quarantine, row[8])
+        set_run_status(self.wd, self.cycle_id, "finalized")
+
+        with mock.patch.object(
+            watch_state.os.path, "realpath", self._escapes(path, "/elsewhere/loot")
+        ):
+            result = run_cleanup(self.wd, now=PAST_RETENTION)
+
+        self.assertEqual((result["deleted"], result["bytes_reclaimed"]), (0, 0))
+        self.assertEqual(len(result["errors"]), 1)
+        self.assertIn("refusing to remove path outside workdir", result["errors"][0])
+        self.assertTrue(os.path.exists(path))
+
+    def test_remove_topic_tree_refuses_a_tree_outside_the_root(self):
+        tree = os.path.join(self.wd, "topics", "topic-one")
+        self.assertTrue(os.path.isdir(tree))
+        before = snapshot_tree(tree)
+
+        with mock.patch.object(
+            watch_state.os.path, "realpath", self._escapes(tree, "/elsewhere/topics")
+        ):
+            with self.assertRaises(watch_state.WatchError) as caught:
+                watch_state._remove_topic_tree(self.wd, "topic-one")
+        self.assertEqual(caught.exception.code, "unsafe_path")
+        self.assertEqual(snapshot_tree(tree), before)
 
 
 # ------------------------------------------------------------------
