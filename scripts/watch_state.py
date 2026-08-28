@@ -1163,13 +1163,17 @@ def _start_run_body(conn, workdir, args, run_token, adopted, lifecycle, timeout)
 
 
 # Emitted by finalize-run when a lane of the finalized cycle was sealed
-# unjoined -- the shape a `status=dispatched` cron reply leaves behind (spec
-# section 5.2). It lives in the digest body rather than in the agent's prose so
-# the immutable digest_hash covers it and the response stays the file verbatim.
+# unjoined (spec section 5.2). Its trigger is join_status='unjoined', which is
+# every result that is not an explicit per-task success -- a background handle,
+# but equally a timed-out, errored, or interrupted child -- so the line names
+# them all rather than only the `status=dispatched` case. It lives in the
+# digest body rather than in the agent's prose so the immutable digest_hash
+# covers it and the response stays the file verbatim.
 COMPATIBILITY_WARNING_UNJOINED = (
-    "Compatibility warning: the delegation batch returned a background handle "
-    "(status=dispatched); this pass sealed its lane unjoined, recorded no "
-    "evidence, and will retry the topic on the next pass."
+    "Compatibility warning: the delegation batch did not return a joined "
+    "result (background handle, timeout, or interruption); this pass sealed "
+    "its lane unjoined, recorded no evidence, and will retry the topic on the "
+    "next pass."
 )
 
 
