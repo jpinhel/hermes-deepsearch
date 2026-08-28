@@ -1,0 +1,30 @@
+
+[36m┌─────────────────────────────────────────────────────────────────────────┐[0m
+[36m│                         Scheduled Jobs                                  │[0m
+[36m└─────────────────────────────────────────────────────────────────────────┘[0m
+
+  [33ma3f9c21b4e77[0m [32m[active][0m
+    Name:      deepsearch-watch-all
+    Schedule:  every 6 hours
+    Repeat:    ∞
+    Next run:  2026-08-27T18:00:00+00:00
+    Deliver:   telegram
+    Skills:    deepsearch
+    Workdir:   /srv/watch/project
+    Last run:  2026-08-27T12:00:04+00:00  [31merror: delivery failed[0m
+    Execution: running  6b1d0d0c9a4f4d5f8e2b7c3a1f0e9d88
+    [33m⚠ Delivery failed:[0m telegram gateway returned HTTP 502
+
+  [33m71c4de90aa12[0m [33m[paused][0m
+    Name:      morning-briefing
+    Schedule:  every day at 07:00
+    Repeat:    ∞
+    Next run:  2026-08-28T07:00:00+00:00
+    Deliver:   local
+    Skills:    news
+    Workdir:   /srv/briefing
+
+[33m  ⚠  Gateway is not running — jobs won't fire automatically.[0m
+[2m     Start it with: hermes gateway install[0m
+[2m                    sudo hermes gateway install --system  # Linux servers[0m
+[2m     Check status:  hermes cron status[0m

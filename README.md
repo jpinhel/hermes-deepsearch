@@ -35,6 +35,8 @@ Works on stock delegation config.
   cited report in `deepsearch-runs/<slug>/report.md`.
 - `deepsearch heavy X` → 3 parallel explorers with distinct angles + synthesis.
 - "quick" caps at 2 rounds.
+- `deepsearch watch X` → watch mode: a scheduled dossier instead of a one-shot
+  report. Also `deepsearch watch-status` and `deepsearch unwatch X`.
 
 ## Measured, not claimed
 
@@ -72,7 +74,54 @@ each design choice, with local deviations stated, are in
 [`docs/bibliography.md`](docs/bibliography.md).
 
 Files: `SKILL.md` (normal loop), `references/explorer-brief.md` (the child
-contract), `references/heavy-mode.md` (loaded only when heavy is requested).
+contract), `references/heavy-mode.md` (loaded only when heavy is requested),
+`references/watch-mode.md` (loaded only on a watch command).
+
+## Watch mode
+
+A report answers a question once. Watch mode keeps answering it: it maintains
+a dossier of facts about one question and updates **what you believe**, not
+just which URLs appeared. Each scheduled pass runs one discovery child,
+classifies what it found against the facts already held, and commits the
+result in a single transaction — so a pass either changes the dossier
+completely or not at all.
+
+```
+> deepsearch watch which coastal ferry fares change on the island route?
+> deepsearch watch-status
+> deepsearch unwatch coastal-ferry-fares
+```
+
+Setup asks for a schedule and a delivery target, then creates one cron job
+(`deepsearch-watch-all`) that runs the passes. Each pass returns its digest as
+its response, or stays silent when nothing was found and the previous delivery
+is known to have landed.
+
+**Storage.** Everything lives under `deepsearch-watch/` in the project
+directory: canonical state in `state.sqlite3` (mode 0600, directories 0700),
+plus rendered `dossier.md`, `sources.md`, `facts-history.md`, and one
+immutable `runs/<run-id>/digest.md` per pass. The extracted text of every
+cited page is cached at rest inside that database — see
+[SECURITY.md](SECURITY.md). The workdir must be on a local filesystem; network
+mounts are refused at `init`. `deepsearch-watch/` is gitignored.
+
+**Delivery limitation.** Hermes makes exactly one delivery attempt per pass.
+After finalization but before or during that attempt, the digest may not reach
+you — deepsearch does not know whether the transport accepted it and never
+re-sends. State and the digest stay on disk; the next pass warns once and
+`watch-status` points at the file.
+
+**Shipped in this phase**: one watched topic, one discovery lane per pass,
+new facts and confirmations with cited evidence, quarantine of unregistered
+output, a fenced single-writer lease, cron reconciliation, and delivery
+preflight. **Not shipped**: re-fetching known sources to detect changes,
+corrections/conflicts/supersessions (contradicting evidence is recorded
+`inconclusive` rather than resolved), feeds, facets, multiple topics, and
+schema migrations.
+
+Watch mode has **no measured runs yet**: the 48-hour soak that gates it is
+still pending, and the numbers in "Measured, not claimed" above describe
+normal and heavy mode only.
 
 ## Compatibility
 

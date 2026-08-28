@@ -1,0 +1,3 @@
+[2m6b1d0d0c9a4f4d5f8e2b7c3a1f0e9d88[0m  running    job=a3f9c21b4e77  source=cron  2026-08-27T18:00:00.418293+00:00
+[2m5a0c9e7d2b3f41a6b8d4c2e0f1a39b77[0m  [32mcompleted[0m  job=a3f9c21b4e77  source=cron  2026-08-27T12:00:00.201884+00:00
+[2m4e8b7a6c5d4f39a2b1c0d9e8f7a65544[0m  [32mcompleted[0m  job=a3f9c21b4e77  source=cron  2026-08-27T06:00:00.117420+00:00
