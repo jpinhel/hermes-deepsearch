@@ -340,8 +340,10 @@ a cron job here.
 
 8. **`finalize-run --run-token <token>`.** Writes the immutable
    `runs/<run-id>/digest.md`, releases the lease, and returns `digest_path`,
-   `delivery`, `response_mode`, `response_text`. Do not pass `--preflight`; the
-   helper runs the real probe itself. It refuses a cycle `apply-cycle` never
+   `delivery`, `response_mode`, `response_text`. Do not pass `--preflight`: it
+   pins a delivery verdict, it is reserved for the test suite, and the helper
+   refuses it (`code: preflight_override_disabled`) — the real probe is the
+   helper's to run. It refuses a cycle `apply-cycle` never
    applied (`code: cycle_not_applied`): run step 7 first, or finalize
    `--failed` when the pass genuinely has nothing to adjudicate. The refusal
    keeps your lease, so either way is still open.

@@ -98,6 +98,10 @@ _NOW_ENV_VAR = "WATCH_STATE_NOW"
 # named checkpoint. See _fault() below.
 _FAULT_ENV_VAR = "WATCH_STATE_FAULT"
 
+# Env var a test process sets to '1' to make finalize-run honor its
+# --preflight override. See _preflight_for_finalize().
+_PREFLIGHT_OVERRIDE_ENV = "WATCH_STATE_TEST_PREFLIGHT"
+
 
 class WatchError(Exception):
     """A user-facing helper error: carries a stable machine-readable code.
@@ -4107,16 +4111,28 @@ def cmd_delivery_preflight(args: argparse.Namespace) -> dict:
 
 
 def _preflight_for_finalize(conn: sqlite3.Connection, override):
-    """(verdict, warning) for finalize-run and the overlap branch of start-run.
+    """(verdict, warning) for finalize-run.
 
-    `--preflight` stays available so tests can pin a verdict without a CLI;
-    when it is absent the real read-only preflight runs. Either way the answer
-    is computed BEFORE the write transaction opens, because it can subprocess
-    the Hermes CLI and must not hold SQLite's write lock while it waits.
+    With no override the real read-only preflight runs. The answer is computed
+    BEFORE the write transaction opens, because it can subprocess the Hermes
+    CLI and must not hold SQLite's write lock while it waits.
+
+    `--preflight` pins a verdict without a CLI, which is what the test suite
+    needs and what an agent must never have: `--preflight ok` would earn
+    [SILENT] with no probe at all, the collapse spec section 5.3 forbids and
+    the model-controlled override section 2 rules out. Documenting "do not
+    pass it" is not a guard, so the flag is honored only for a process that
+    opts in through the environment.
     """
     if override is None:
         verdict = delivery_verdict(conn)
         return verdict["delivery"], verdict["warning"]
+    if os.environ.get(_PREFLIGHT_OVERRIDE_ENV) != "1":
+        raise WatchError(
+            "--preflight pins the delivery verdict and is available to the test"
+            " suite only; finalize-run runs the real preflight itself",
+            code="preflight_override_disabled",
+        )
     if override == "ok":
         return "ok", None
     if override == "unknown":

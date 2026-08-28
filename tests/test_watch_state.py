@@ -12,6 +12,12 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 import watch_state
 
+# finalize-run honors its --preflight override only for a process that opts in
+# here, so that an agent can never pin its own delivery verdict (spec section
+# 5.3). Every test module imports this one, so arming it once arms the whole
+# suite; the test that pins the refusal unsets it explicitly.
+os.environ["WATCH_STATE_TEST_PREFLIGHT"] = "1"
+
 
 def run_cli(*argv):
     """One helper invocation, exactly as the agent makes it: argv in, exit code
