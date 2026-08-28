@@ -43,10 +43,14 @@ the child's point of view; your own context grows only by compressed digests
   On any of those four — at that moment, not before — load
   `skill_view("deepsearch", "references/watch-mode.md")` and follow it instead
   of everything below. Prerequisite: `delegation.child_timeout_seconds` must
-  be a finite 30-1200 (the reference stops and asks if it is not). Watch mode
-  additionally needs the `terminal` toolset (it drives `scripts/watch_state.py`)
-  and `file` (it writes one `decisions.json` per cycle); these are not in
-  `requires_toolsets` because normal and heavy mode need neither.
+  be a finite 30-1200 (the reference stops and asks if it is not). The helper
+  it drives is `${HERMES_SKILL_DIR}/scripts/watch_state.py` — that absolute
+  path is what the reference calls `<skill-dir>/scripts/watch_state.py`, since
+  the token is substituted here but not in files loaded through `skill_view`.
+  Watch mode therefore needs the `terminal` toolset, plus `file` (it writes one
+  `decisions.json` per cycle); neither is in `requires_toolsets`, because
+  listing a toolset there hides the whole skill wherever it is unavailable and
+  normal and heavy mode need neither.
 
 ## Workspace bootstrap
 

@@ -16,9 +16,15 @@ never hand-build a path under `<workdir>`.
 python3 <skill-dir>/scripts/watch_state.py <command> --workdir <workdir> [flags]
 ```
 
-`<skill-dir>` is the directory this file was loaded from (the one holding
-`SKILL.md`). `<workdir>` is absolute, always the same one. Requires the
-`terminal` toolset; writing `decisions.json` requires `file`.
+`<skill-dir>` is the absolute skill directory Hermes already resolved for you:
+SKILL.md names the helper as `${HERMES_SKILL_DIR}/scripts/watch_state.py` and
+that token is substituted before you read it, and the skill's activation
+message repeats it as `[Skill directory: /abs/path]`. Use that path. This file
+is loaded through `skill_view`, which does **not** substitute the token, so a
+literal `${HERMES_SKILL_DIR}` here would stay literal.
+
+`<workdir>` is absolute, always the same one. Requires the `terminal` toolset;
+writing `decisions.json` requires `file`.
 
 Every command prints exactly ONE JSON object on stdout. Exit 0 = success
 (including `skipped_overlap`); exit 1 = refusal, `{"error": ..., "code": ...}`;
@@ -87,11 +93,26 @@ One topic per workdir in Phase 1. A second `watch` is refused
    Refused until a cycle has been applied — the topic becomes schedulable only
    after its first dossier is committed.
 
-6. **Register the cron job** (only after step 5, never before):
+6. **Settle the schedule and the delivery target with the user** — before the
+   fingerprint, which carries both and is what every later reconciliation
+   matches on.
+
+   - **Schedule**: one global cadence for the whole workdir; there are no
+     per-topic schedules. Propose one from the question (how fast can this
+     answer actually change?) and get the user's agreement.
+   - **Delivery target**: a concrete gateway target the user names. If Hermes
+     reports that the origin resolves to local-only delivery, do not accept it
+     silently — say that digests would land on disk and be delivered nowhere,
+     and make the user choose explicitly between accepting local output and
+     naming a gateway target.
+
+7. **Register the cron job** (only after steps 5 and 6, never before):
 
    a. `cron --action=commit --run-token <token> --intent creating
-      --fingerprint-json '<json>'` where the JSON carries `name`, `workdir`
-      (absolute), `prompt`, `schedule`, `delivery_target`.
+      --fingerprint-json '<json>'`. The JSON must carry **exactly** these five
+      keys, every one a non-empty string: `name`, `workdir` (absolute),
+      `prompt`, `schedule`, `deliver`. A missing or extra key is refused
+      (`code: invalid_fingerprint`).
    b. The reply is either `{"status": "registered", "cron_job_id": ...,
       "adopted": true}` — an existing job matched the identity
       `(name, workdir)`, you are done — or
@@ -119,12 +140,6 @@ One topic per workdir in Phase 1. A second `watch` is refused
    created. If the lease is gone too, `cron --action=begin` returns a fresh
    maintenance token for that resume and nothing else.
 
-7. **Delivery target is the user's decision.** If Hermes reports the origin
-   resolves to local-only delivery, do not accept it silently: state that
-   digests would land locally and not be delivered anywhere, and ask the user
-   to either accept local output or name a concrete gateway target. Record the
-   answer in the fingerprint's `delivery_target`.
-
 8. **Finalize.** `finalize-run --run-token <token>`. Report the topic slug,
    the schedule, and the dossier path.
 
@@ -138,10 +153,12 @@ The cron entry point. Valid to run by hand for testing. Never create or modify
 a cron job here.
 
 1. **`delivery-preflight`** first, before `start-run`. It returns
-   `{"delivery": "ok"|"failed"|"unknown", "warning": ...}` and mutates
-   nothing. You do not act on it directly — the helper carries the verdict
-   into the digest — but running it first is what makes an overlap response
-   correct.
+   `{"delivery": "ok"|"failed"|"unknown", "warning": ...}`, mutates nothing,
+   and describes the PREVIOUS execution's delivery, never this one's. Run it
+   first so you know that verdict before committing to a pass: a `failed` or
+   `unknown` reading means this pass cannot end `[SILENT]` whatever it finds.
+   You do not have to carry the value anywhere — `start-run`'s overlap branch
+   and `finalize-run` each probe again for themselves.
 
 2. **`start-run --scheduler-execution-id <id>`**. Take `<id>` from the cron
    execution context if it is available to you; omit the flag entirely if it
@@ -318,8 +335,9 @@ Report from its JSON:
   fresh probe and not the verdict of an overlap preflight. Say "as of the last
   finalized run". `unknown` means the Hermes CLI could not be read, not that
   delivery failed.
-- `pending_cleanup`: `artifacts` / `bytes` retained, and how much of that is
-  `reclaimable` under the 7-day / 50-MiB rule. Reporting it reclaims nothing.
+- `pending_cleanup`: `artifacts` and `bytes` retained, plus
+  `reclaimable_artifacts` and `reclaimable_bytes` — how much of that the
+  7-day / 50-MiB rule would release. Reporting it reclaims nothing.
 
 ## `/deepsearch unwatch <topic>`
 
@@ -330,7 +348,8 @@ Destructive: it deletes the topic, its facts, its sources, and its files.
 2. `topic --action=remove --topic <id> --confirmed` → `{"status": "deleting",
    "run_token": ...}`. Hold that token for every step below.
 3. `cron --action=clear --run-token <token>` → `{"status": "removing",
-   "action_required": "remove"|"none", "job_id": ...}`.
+   "action_required": "remove"|"none", "job_id": ...}`. If it refuses with
+   `code: not_registered`, there is no job to clear: skip to step 6.
 4. If `action_required: "remove"`, remove **that job id and no other** with the
    cron tool.
 5. `cron --action=clear --run-token <token> --cleared` → `{"status": "none"}`.
@@ -357,6 +376,10 @@ Health and research outcome are separate fields. The helper decides both.
 | `quiet` | Complete execution, valid search, no reportable effect |
 | `inconclusive` | Evidence could not be extracted, scoped, or classified reliably |
 | `not_run` | Execution was skipped or failed before research |
+
+`skipped` and `not_run` describe a pass that never got a cycle — an overlap,
+or a refused configuration. `apply-cycle` never stores them; it only ever
+records `complete`/`partial`/`failed` with `findings`/`quiet`/`inconclusive`.
 
 `[SILENT]` is earned, not assumed: only when delivery preflight is `ok` **and**
 the pass is `complete + quiet`, or `ok` and skipped for overlap. Any finding,

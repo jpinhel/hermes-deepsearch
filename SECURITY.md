@@ -21,6 +21,8 @@ Relevant properties:
 ## Watch mode
 
 Watch mode ships `scripts/watch_state.py`, run through the `terminal` toolset.
+[README.md](README.md#watch-mode) states what this phase ships versus what it
+defers, and the delivery limitation that comes with it.
 
 - **Code surface**: Python standard library only, no dependencies. Its only
   subprocess calls are the read-only `hermes cron list` and `hermes cron runs`
