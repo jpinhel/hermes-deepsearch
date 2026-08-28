@@ -812,15 +812,63 @@ def _clear_lease(conn: sqlite3.Connection, token_hash: str) -> None:
     conn.execute("DELETE FROM leases WHERE id = 1 AND token_hash = ?", (token_hash,))
 
 
+def _expected_filenames(conn: sqlite3.Connection, lane_id: str) -> list:
+    """The registered filenames a lane seals with.
+
+    From the moment a lane leaves 'open' these are its ONLY filename
+    authority, so both entries into sealing -- ingest-extracts and the
+    crash-recovery path below -- freeze the same list.
+    """
+    return [
+        name
+        for (name,) in conn.execute(
+            "SELECT filename FROM cycle_extracts WHERE lane_id = ? AND kind = 'file'"
+            " AND state = 'registered' AND filename IS NOT NULL ORDER BY id",
+            (lane_id,),
+        ).fetchall()
+    ]
+
+
+def _abandon_open_lanes(conn: sqlite3.Connection, cycle_id: int) -> None:
+    """Move every still-open lane of an abandoned cycle into 'sealing'/unjoined.
+
+    A run killed before ingest-extracts leaves its lane 'open' with a live
+    child token. Spec section 4 owes that lane the unjoined guarantees anyway:
+    a late register-extract must fail, no byte may become evidence, and the
+    directory must be reclaimable by lifecycle cleanup. Nobody will ever call
+    ingest-extracts for it, so the abandonment does the open -> sealing half
+    itself -- same transition ingest-extracts makes, same frozen expected
+    paths, same revoked token. reconcile_lane() finishes it 'discarded' from
+    the recovery pass in _housekeeping(), and cleanup() then reclaims it.
+    """
+    for (lane_id,) in conn.execute(
+        "SELECT lane_id FROM cycle_lanes WHERE cycle_id = ? AND seal_state = 'open' ORDER BY rowid",
+        (cycle_id,),
+    ).fetchall():
+        conn.execute(
+            "UPDATE cycle_lanes SET seal_state = 'sealing', join_status = 'unjoined',"
+            " expected_paths = ?, revoked_token_hash = token_hash, token_hash = NULL"
+            " WHERE lane_id = ?",
+            (json.dumps(_expected_filenames(conn, lane_id)), lane_id),
+        )
+
+
 def resume_pending(conn: sqlite3.Connection) -> int:
     """Mark cycles left 'running' by a fenced-out epoch as 'abandoned'.
 
     Runs inside the caller's transaction. A crashed run never learns its own
     outcome, so the next run records the abandonment rather than inventing a
-    delivery result (spec section 5.3). The filesystem half of that recovery
-    is resume_sealing_lanes(), which runs outside any transaction.
+    delivery result (spec section 5.3). Each abandoned cycle's open lanes are
+    sealed unjoined here; the filesystem half of that recovery is
+    resume_sealing_lanes(), which runs outside any transaction.
     """
     epoch = int(get_setting(conn, "fencing_epoch", "0"))
+    stale = conn.execute(
+        "SELECT id FROM cycles WHERE run_status = 'running' AND lease_epoch < ?",
+        (epoch,),
+    ).fetchall()
+    for (cycle_id,) in stale:
+        _abandon_open_lanes(conn, cycle_id)
     cursor = conn.execute(
         "UPDATE cycles SET run_status = 'abandoned' WHERE run_status = 'running' AND lease_epoch < ?",
         (epoch,),
@@ -1908,14 +1956,7 @@ def _begin_sealing(conn: sqlite3.Connection, run_token: str, lane_id: str, join_
         if row is None or row[0] != "open":
             conn.execute("ROLLBACK")
             return False
-        expected = [
-            name
-            for (name,) in conn.execute(
-                "SELECT filename FROM cycle_extracts WHERE lane_id = ? AND kind = 'file'"
-                " AND state = 'registered' AND filename IS NOT NULL ORDER BY id",
-                (lane_id,),
-            ).fetchall()
-        ]
+        expected = _expected_filenames(conn, lane_id)
         conn.execute(
             "UPDATE cycle_lanes SET seal_state = 'sealing', join_status = ?, expected_paths = ?,"
             " revoked_token_hash = token_hash, token_hash = NULL WHERE lane_id = ?",
