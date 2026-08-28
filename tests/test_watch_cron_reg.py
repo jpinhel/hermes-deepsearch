@@ -24,6 +24,7 @@ import watch_state
 
 from test_watch_state import (
     add_findings,
+    add_topic,
     db_query,
     env,
     init_workdir,
@@ -444,6 +445,58 @@ class TestCronRegistration(unittest.TestCase):
 # ------------------------------------------------------------------
 # delivery-preflight (spec section 5.3)
 # ------------------------------------------------------------------
+
+class TestPreflightOverride(unittest.TestCase):
+    """`--preflight` pins a verdict without a Hermes CLI.
+
+    That is a test affordance and nothing else: an agent free to pass
+    `--preflight ok` would earn [SILENT] with no probe at all, which is the
+    collapse spec section 5.3 forbids and the model-controlled override
+    section 2 rules out. The helper honors the flag only for a process that
+    opted in through the environment; the suite does, a scheduled agent does
+    not.
+    """
+
+    def _applied_cycle(self, tmp):
+        wd = init_workdir(tmp)
+        add_topic(wd)
+        code, started = start_run(wd, T0, "0", "--scheduler-execution-id", CURRENT_EXECUTION)
+        self.assertEqual((code, started["status"]), (0, "started"), msg=started)
+        set_cycle_outcome(wd, started["cycle_id"], "complete", "quiet")
+        return wd, started
+
+    def test_refused_without_the_opt_in(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wd, started = self._applied_cycle(tmp)
+            with env(WATCH_STATE_NOW=T1, WATCH_STATE_TEST_PREFLIGHT=None):
+                code, refused = run_cli(
+                    "finalize-run", "--workdir", wd, "--run-token", started["run_token"],
+                    "--preflight", "ok",
+                )
+            self.assertEqual((code, refused["code"]), (1, "preflight_override_disabled"))
+            # Refused before anything was written, and the run is still the
+            # caller's to finalize properly.
+            self.assertEqual(
+                db_query(wd, "SELECT run_status FROM cycles WHERE id = ?", (started["cycle_id"],)),
+                [("running",)],
+            )
+            self.assertFalse(os.path.exists(os.path.join(wd, "runs")))
+            self.assertIsNotNone(lease_row(wd))
+
+    def test_honored_for_an_opted_in_process(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wd, started = self._applied_cycle(tmp)
+            # No Hermes CLI is scripted here: a honored override is precisely a
+            # verdict reached without one.
+            with env(WATCH_STATE_NOW=T1, WATCH_STATE_TEST_PREFLIGHT="1"):
+                code, final = run_cli(
+                    "finalize-run", "--workdir", wd, "--run-token", started["run_token"],
+                    "--preflight", "failed",
+                )
+            self.assertEqual((code, final["status"]), (0, "finalized"), msg=final)
+            self.assertEqual(final["delivery"], "failed")
+            self.assertEqual(final["response_mode"], "report")
+
 
 class TestDeliveryPreflight(unittest.TestCase):
     def preflight(self, wd):
