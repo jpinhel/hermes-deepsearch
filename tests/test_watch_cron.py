@@ -60,11 +60,14 @@ SUMMARY = "The island ferry route is watched for regulated fare and sailing chan
 
 # The line finalize-run puts in the digest body when any lane of the finalized
 # cycle was sealed unjoined. Spelled out here on purpose: this suite is what
-# pins the wording, not a reference to the helper's own constant.
+# pins the wording, not a reference to the helper's own constant. It names
+# every trigger, because join_status='unjoined' covers a timed-out or
+# interrupted child as well as a background handle.
 COMPATIBILITY_WARNING = (
-    "Compatibility warning: the delegation batch returned a background handle "
-    "(status=dispatched); this pass sealed its lane unjoined, recorded no "
-    "evidence, and will retry the topic on the next pass."
+    "Compatibility warning: the delegation batch did not return a joined "
+    "result (background handle, timeout, or interruption); this pass sealed "
+    "its lane unjoined, recorded no evidence, and will retry the topic on the "
+    "next pass."
 )
 
 
