@@ -788,7 +788,9 @@ class TestApplyQuarantine(unittest.TestCase):
             write_decisions(wd, begun, [candidate()])
             code, out = apply_cycle(wd, begun["run_token"], begun["cycle_id"])
             self.assertEqual(code, 0, out)
-            self.assertEqual((out["health"], out["research_outcome"]), ("partial", "inconclusive"))
+            # The lane joined and every extract it returned is invalid: spec
+            # section 6's "Backend returned only invalid extracts".
+            self.assertEqual((out["health"], out["research_outcome"]), ("failed", "inconclusive"))
             self.assertEqual(out["findings"], 0)
             row = counts(wd)
             self.assertEqual((row["sources"], row["facts"], row["findings"]), (0, 0, 0))
@@ -805,7 +807,10 @@ class TestApplyQuarantine(unittest.TestCase):
             write_decisions(wd, begun, [candidate()])
             code, out = apply_cycle(wd, begun["run_token"], begun["cycle_id"])
             self.assertEqual(code, 0, out)
-            self.assertEqual((out["health"], out["research_outcome"]), ("partial", "inconclusive"))
+            # Nothing admissible came back from a lane that was asked for a
+            # file, so no lane produced valid evidence and the child's work
+            # did not survive.
+            self.assertEqual((out["health"], out["research_outcome"]), ("failed", "inconclusive"))
             self.assert_quarantined(wd, "c1", "x1", "extract_missing")
 
     def test_unknown_handle_quarantined_prevents_quiet(self):

@@ -3196,14 +3196,16 @@ def _cycle_outcome(
     if discarded or degraded or quarantined or over_budget:
         health = _worst_health(health, "partial")
     # 'failed' is "no lane produced valid evidence AND execution errored or
-    # timed out" (spec section 6) -- both halves, not just the first. A lane
-    # that never joined after its child had already produced files is a failed
-    # pass: work was attempted and none of it survived. A lane discarded with
-    # nothing registered at all is not, because no child ever ran -- that is
-    # exactly what a `status=dispatched` cron reply leaves behind, and spec
-    # section 5.2 records it partial + inconclusive so the topic is retried
-    # later rather than reported as a research failure.
-    if not admissible and not joined and degraded:
+    # timed out" (spec section 6) -- both halves, not just the first. The
+    # second half is a degraded extract: a child was asked for a file and what
+    # came back was missing, invalid, or inadmissible. That covers a joined
+    # lane whose extracts are all invalid (section 6's own example) as well as
+    # a lane declared unjoined over files a child had already produced.
+    # A lane discarded with nothing registered at all is neither, because no
+    # child ever ran -- exactly what a `status=dispatched` cron reply leaves
+    # behind, which spec section 5.2 records partial + inconclusive so the
+    # topic is retried rather than reported as a research failure.
+    if not admissible and degraded:
         health = _worst_health(health, "failed")
 
     if findings:
