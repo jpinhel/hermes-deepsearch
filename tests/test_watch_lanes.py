@@ -32,8 +32,17 @@ PAST_RETENTION = "2020-01-12T00:00:00Z"
 # Two scheduled passes far enough apart that the first one's lease (T + 600 s
 # at T = 600) has expired by the time the second one asks for it.
 NEXT_PASS = "2020-01-01T00:25:00Z"
-# Used only to close a lease window mid-command; far past any real lease.
-FAR_FUTURE = "2031-01-01T00:00:00Z"
+
+
+def far_future():
+    """A pinned 'now' that is certainly past the lease the caller is holding.
+
+    Used only to close a lease window mid-command. It is derived from the
+    clock the lease was taken against -- these cases open theirs against the
+    wall clock -- because a literal instant silently stops expiring anything
+    the day it becomes the past.
+    """
+    return watch_state._add_seconds(watch_state.now_iso(), 2 * watch_state.LEASE_DEADLINE_SECONDS)
 
 
 # ------------------------------------------------------------------
@@ -440,7 +449,7 @@ class TestSealingFaults(LaneCase):
 
         def expire_after_txn_a(*args, **kwargs):
             outcome = real_begin(*args, **kwargs)
-            os.environ["WATCH_STATE_NOW"] = FAR_FUTURE   # the lease window closes
+            os.environ["WATCH_STATE_NOW"] = far_future()   # the lease window closes
             return outcome
 
         with env(WATCH_STATE_NOW=None):
@@ -462,7 +471,7 @@ class TestSealingFaults(LaneCase):
         real_complete = watch_state._complete_pending_quarantines
 
         def expire_mid_reconcile(*args, **kwargs):
-            os.environ["WATCH_STATE_NOW"] = FAR_FUTURE   # expires during the fs phase
+            os.environ["WATCH_STATE_NOW"] = far_future()  # expires during the fs phase
             return real_complete(*args, **kwargs)
 
         with env(WATCH_STATE_NOW=None):

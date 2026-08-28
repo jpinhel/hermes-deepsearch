@@ -836,13 +836,17 @@ class TestApplyQuarantine(unittest.TestCase):
             self.assertEqual((out["health"], out["research_outcome"]), ("partial", "inconclusive"))
             self.assert_quarantined(wd, "c1", None, "no_handle")
 
-    def test_unjoined_lane_yields_failed_inconclusive(self):
+    def test_unjoined_lane_with_a_degraded_extract_is_failed(self):
         with tempfile.TemporaryDirectory() as tmp:
             wd, begun, _ = pipeline(tmp, join="unjoined")
             write_decisions(wd, begun, [candidate()])
             code, out = apply_cycle(wd, begun["run_token"], begun["cycle_id"])
             self.assertEqual(code, 0, out)
-            # No admissible extract and no joined lane: nothing succeeded.
+            # The lane DID produce a file, and sealing unjoined quarantined it:
+            # no admissible extract plus at least one degraded one is `failed`.
+            # A discarded lane with nothing registered at all is `partial`
+            # instead -- that is the dispatched case, covered end to end in
+            # test_watch_cron.py's outcome matrix.
             self.assertEqual((out["health"], out["research_outcome"]), ("failed", "inconclusive"))
             self.assertEqual(counts(wd)["facts"], 0)
 

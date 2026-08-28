@@ -775,6 +775,11 @@ def require_run_token(conn: sqlite3.Connection, token: str) -> dict:
     'stale_token' (no matching lease), 'fenced' (a newer epoch exists), or
     'lease_expired' (window or absolute deadline passed -- an expired owner
     fails even before anyone takes over). Returns the lease row.
+
+    `leases.kind` is deliberately not checked: a token is authorized by being
+    THE current lease's token, and the maintenance lease cron --action=begin
+    takes is a full run lease for the resume it exists to finish. Kind is
+    recorded for `status` to report, not as a second capability bit.
     """
     lease = _read_lease(conn)
     if lease is None or not secrets.compare_digest(lease["token_hash"], _hash_token(token)):
@@ -1152,14 +1157,14 @@ def _start_run_body(conn, workdir, args, run_token, adopted, lifecycle, timeout)
 
     lane = {"lane_id": lane_id, "lane_token": lane_token, "incoming_dir": incoming}
     result = {
-    "status": "started",
-    "run_id": run_id,
-    "run_token": run_token,
-    "epoch": epoch,
-    "topic": {"id": topic_id, "slug": slug, "question": question},
-    "cycle_id": cycle_id,
-    "lane": lane,
-    "brief": _build_brief(conn, topic_id, question, summary, lane),
+        "status": "started",
+        "run_id": run_id,
+        "run_token": run_token,
+        "epoch": epoch,
+        "topic": {"id": topic_id, "slug": slug, "question": question},
+        "cycle_id": cycle_id,
+        "lane": lane,
+        "brief": _build_brief(conn, topic_id, question, summary, lane),
     }
     if housekeeping:
         result["housekeeping_errors"] = housekeeping
@@ -3848,7 +3853,9 @@ _CRON_FIELD_KEYS = {
     "script": "script",
     "workdir": "workdir",
     "last run": "last_run",
-    "execution": "execution",
+    # No "execution" entry: the listing's `Execution:` line duplicates what
+    # `cron runs` reports, and delivery_verdict() reads the live execution id
+    # from the run records instead (LIVE_EXECUTION_STATUSES below).
 }
 # `<exec-id>  completed  job=<job-id>  source=cron  <claimed-at>`
 _CRON_RUN_RECORD = re.compile(
@@ -3933,12 +3940,6 @@ def _split_last_run(value):
     return parts[0], (parts[1].strip() if len(parts) > 1 else None)
 
 
-def _split_execution(value):
-    """`<status>  <execution-id>` -> (status, id)."""
-    parts = (value or "").split()
-    return (parts[0] if parts else None), (parts[1] if len(parts) > 1 else None)
-
-
 def parse_cron_list(text: str) -> list:
     """Job blocks printed by `hermes cron list --all` (hermes_cli/cron.py's
     cron_list). Everything this parser does not recognise -- the box header,
@@ -3969,7 +3970,6 @@ def parse_cron_list(text: str) -> list:
 
     for job in jobs:
         job["last_run_at"], job["last_status"] = _split_last_run(job.get("last_run"))
-        job["execution_status"], job["execution_id"] = _split_execution(job.get("execution"))
     return jobs
 
 
@@ -4681,13 +4681,8 @@ def main(argv: list[str]) -> int:
         print(json.dumps({"error": str(exc), "code": "usage"}))
         return 2
 
-    handler = _COMMANDS.get(args.command)
-    if handler is None:
-        print(json.dumps({"error": f"unknown command: {args.command}", "code": "usage"}))
-        return 2
-
     try:
-        result = handler(args)
+        result = _COMMANDS[args.command](args)
     except WatchFault as exc:
         print(json.dumps({"error": str(exc), "code": "fault"}))
         return 1
