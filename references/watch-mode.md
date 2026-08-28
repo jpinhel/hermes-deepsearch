@@ -72,30 +72,12 @@ One topic per workdir in Phase 1. A second `watch` is refused
    it refuses network filesystems and unusable SQLite locking — if it refuses,
    report the message and stop; there is no override.
 
-2. **Begin the topic.** `topic --action=begin --question "<question verbatim>"`
-   (add `--slug <slug>` only if the derived one collides). Returns `topic_id`,
-   `slug`, `run_token`, `cycle_id`, and `lane` — hold all of them.
-
-3. **Adopt the bootstrap cycle.**
-   `start-run --adopt-token <run_token from begin>` — no
-   `--scheduler-execution-id`, this is interactive, not a scheduled execution.
-   It reuses that same cycle and lane and **rotates the lane token**: from here
-   on use the `lane.lane_token` `start-run` returned, not the one `begin` gave
-   you. The old one is dead. A `refused_config` here means the watchdog gate
-   above is not satisfied: fix it and retry — the pending topic survives, and
-   `topic --action=abort` cleans up if the user gives up.
-
-4. **Run one discovery cycle** exactly as in `watch-all` steps 3-7 below: one
-   child, `ingest-extracts`, `candidate-context` per candidate,
-   `decisions.json`, `apply-cycle`.
-
-5. **Activate.** `topic --action=activate --run-token <token> --topic <id>`.
-   Refused until a cycle has been applied — the topic becomes schedulable only
-   after its first dossier is committed.
-
-6. **Settle the schedule and the delivery target with the user** — before the
-   fingerprint, which carries both and is what every later reconciliation
-   matches on.
+2. **Settle the schedule and the delivery target with the user** — before
+   anything takes a lease. Neither decision depends on the dossier, and every
+   step below runs inside a lease window that expires: a long conversation
+   here would strand a topic that is `active` with no cron job and no clean
+   way back. This is also what the fingerprint in step 7 carries and what
+   every later reconciliation matches on.
 
    - **Schedule**: one global cadence for the whole workdir; there are no
      per-topic schedules. Propose one from the question (how fast can this
@@ -106,7 +88,28 @@ One topic per workdir in Phase 1. A second `watch` is refused
      and make the user choose explicitly between accepting local output and
      naming a gateway target.
 
-7. **Register the cron job** (only after steps 5 and 6, never before):
+3. **Begin the topic.** `topic --action=begin --question "<question verbatim>"`
+   (add `--slug <slug>` only if the derived one collides). Returns `topic_id`,
+   `slug`, `run_token`, `cycle_id`, and `lane` — hold all of them.
+
+4. **Adopt the bootstrap cycle.**
+   `start-run --adopt-token <run_token from begin>` — no
+   `--scheduler-execution-id`, this is interactive, not a scheduled execution.
+   It reuses that same cycle and lane and **rotates the lane token**: from here
+   on use the `lane.lane_token` `start-run` returned, not the one `begin` gave
+   you. The old one is dead. A `refused_config` here means the watchdog gate
+   above is not satisfied: fix it and retry — the pending topic survives, and
+   `topic --action=abort` cleans up if the user gives up.
+
+5. **Run one discovery cycle** exactly as in `watch-all` steps 3-7 below: one
+   child, `ingest-extracts`, `candidate-context` per candidate,
+   `decisions.json`, `apply-cycle`.
+
+6. **Activate.** `topic --action=activate --run-token <token> --topic <id>`.
+   Refused until a cycle has been applied — the topic becomes schedulable only
+   after its first dossier is committed.
+
+7. **Register the cron job** (only after step 6, never before):
 
    a. `cron --action=commit --run-token <token> --intent creating
       --fingerprint-json '<json>'`. The JSON must carry **exactly** these five
@@ -131,6 +134,15 @@ One topic per workdir in Phase 1. A second `watch` is refused
       deliver=<verified gateway target, or local only when explicitly requested>
       ```
 
+      Hermes may only report that the target resolves to local-only delivery
+      here, at create time, even though step 2 settled it. If it does and the
+      user does not accept local output: finish (d) first so the job you
+      created is not left unregistered, then `cron --action=clear --run-token
+      <token>`, remove that job id with the cron tool,
+      `cron --action=clear --run-token <token> --cleared`, and start again at
+      (a) with a corrected `deliver` in the fingerprint. You still hold the
+      token; the topic stays active and keeps its dossier.
+
    d. `cron --action=commit --run-token <token> --job-id <returned id>`.
 
    If more than one job shares the identity, the helper refuses
@@ -143,7 +155,7 @@ One topic per workdir in Phase 1. A second `watch` is refused
 8. **Finalize.** `finalize-run --run-token <token>`. Report the topic slug,
    the schedule, and the dossier path.
 
-If setup fails before step 5: `topic --action=abort --run-token <token>
+If setup fails before step 6: `topic --action=abort --run-token <token>
 --topic <id>`, then `finalize-run --run-token <token> --failed`. No cron job
 is created, and the workdir is clean for a retry.
 
@@ -157,12 +169,16 @@ a cron job here.
    and describes the PREVIOUS execution's delivery, never this one's. Run it
    first so you know that verdict before committing to a pass: a `failed` or
    `unknown` reading means this pass cannot end `[SILENT]` whatever it finds.
-   You do not have to carry the value anywhere — `start-run`'s overlap branch
-   and `finalize-run` each probe again for themselves.
+   You do not have to carry the verdict anywhere — `start-run`'s overlap
+   branch and `finalize-run` each probe again for themselves — but keep
+   `current_execution_id` for step 2.
 
-2. **`start-run --scheduler-execution-id <id>`**. Take `<id>` from the cron
-   execution context if it is available to you; omit the flag entirely if it
-   is not. Three outcomes, all exit 0:
+2. **`start-run --scheduler-execution-id <current_execution_id>`**, the value
+   `delivery-preflight` just returned: it is the execution Hermes has already
+   marked `running` for this pass. Omit the flag only when that value is
+   `null`. The cycle stores it, and that stored id is the only thing that lets
+   a later pass name the exact digest a failed delivery lost — without it the
+   warning can only be generic. Three outcomes, all exit 0:
 
    - `status: "started"` → continue. Keep `run_token`, `topic.slug`,
      `cycle_id`, `lane.lane_id`, `lane.lane_token`, `lane.incoming_dir`,
@@ -217,18 +233,32 @@ a cron job here.
    NOTHING FOUND: say so plainly if that is the case.
    ```
 
-4. **Check the tool result shape.** This decides the whole pass.
+4. **Read the delegation result, then seal the lane.** This decides the whole
+   pass, and it is decided by the discovery task's OWN status, not by the
+   shape of the envelope around it. On validated Hermes v0.19.1 a synchronous
+   batch returns `results: [...]` with one entry per task, whose `status` is
+   one of `completed`, `failed`, `interrupted`, `timeout`, `error`; a
+   background dispatch returns `status: "dispatched"` at the batch level and
+   no per-task results at all.
 
-   - A synchronous `results` payload → the child ran inline. Seal joined:
-     `ingest-extracts --run-token <token> --cycle <id>
-     --lane-status <lane_id>=joined_success`.
-   - `status: "dispatched"` (a background handle) → the batch will not come
-     back inside this turn. Do not wait, do not retry. Seal unjoined:
-     `--lane-status <lane_id>=unjoined`. No bytes are admitted, no source or
-     fact is committed, and the pass records `partial + inconclusive`. The
-     helper writes the compatibility warning into the digest at
-     `finalize-run` — **never author that line yourself**. Skip step 5 and run
-     steps 6-8 with an empty candidate list and `health: "partial"`.
+   - The discovery task's `status` is `completed`, and only then → the child
+     ran to the end inline. Seal joined: `ingest-extracts --run-token <token>
+     --cycle <id> --lane-status <lane_id>=joined_success`.
+   - Anything else (`timeout`, `error`, `failed`, `interrupted`, or a
+     batch-level `status: "dispatched"`) → seal unjoined:
+     `--lane-status <lane_id>=unjoined`. Do not wait and do not retry the
+     batch. No bytes are admitted, no source or fact is committed, and the
+     pass records `partial + inconclusive`. The helper writes the
+     compatibility warning into the digest at `finalize-run` — **never author
+     that line yourself**. Skip step 5 and run steps 6-8 with an empty
+     candidate list and `health: "partial"`.
+
+   `joined_success` is a claim that the child *finished*, not that the tool
+   call returned. A child killed by the timeout has usually written partial
+   files into its incoming directory already; sealing that lane joined
+   snapshots them as evidence, which is precisely what the unjoined rule
+   exists to prevent. When the status is not `completed`, the bytes are
+   inadmissible however complete they look.
 
    `ingest-extracts` returns per-lane seal states and one row per extract:
    `handle`, `state` (`snapshotted` | `quarantined` | `missing` | `invalid`),
@@ -426,8 +456,11 @@ Do not promise any of it, and do not work around its absence:
 
 ## Pitfalls
 
-- Writing the compatibility warning yourself on a dispatched result → it is
-  the helper's line, inside the immutable digest. Yours would be a duplicate.
+- Sealing `joined_success` because the tool call came back, without reading
+  the task's own `status` → a timed-out child's half-written files become
+  evidence.
+- Writing the compatibility warning yourself on an unjoined lane → it is the
+  helper's line, inside the immutable digest. Yours would be a duplicate.
 - Paraphrasing `response_text` → the digest is hashed and auditable; your
   prose is not.
 - Calling `candidate-context` twice for one candidate → double-charges the
