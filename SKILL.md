@@ -1,12 +1,12 @@
 ---
 name: deepsearch
-description: "Use for any question needing multi-step web research: 'research X', 'deepsearch X', 'compare X and Y', state-of-the-art reviews, or whenever a single web_search would be superficial. Runs a Markovian delegation loop producing a cited report at bounded context growth. Heavy mode (3 parallel explorers) only on explicit request."
-version: 0.1.2
+description: "Use for any question needing multi-step web research: 'research X', 'deepsearch X', 'compare X and Y', state-of-the-art reviews, or whenever a single web_search would be superficial. Runs a Markovian delegation loop producing a cited report at bounded context growth. Heavy mode (3 parallel explorers) only on explicit request. Also owns watch mode — 'watch X', 'watch-status', 'unwatch X', 'watch-all' — a scheduled evidence dossier that tracks what is believed about a question over time."
+version: 0.2.0
 author: Jeremy Pinhel
 license: MIT
 metadata:
   hermes:
-    tags: [research, deep-research, web, delegation]
+    tags: [research, deep-research, web, delegation, watch]
     related_skills: [research-workflows, grounded-citations]
     requires_toolsets: [web]
 ---
@@ -37,6 +37,16 @@ the child's point of view; your own context grows only by compressed digests
   loop yourself: same workspace files, same budgets (3 extracts per round),
   same termination rules. Write findings to the workspace after EVERY extract
   and keep only the workspace summary in mind — do not accumulate raw pages.
+- **watch**: a scheduled dossier that updates what is believed about a
+  question, not a one-shot report. Triggers: `watch <question>`,
+  `watch-status`, `unwatch <topic>`, and `watch-all` (the cron entry point).
+  On any of those four — at that moment, not before — load
+  `skill_view("deepsearch", "references/watch-mode.md")` and follow it instead
+  of everything below. Prerequisite: `delegation.child_timeout_seconds` must
+  be a finite 30-1200 (the reference stops and asks if it is not). Watch mode
+  additionally needs the `terminal` toolset (it drives `scripts/watch_state.py`)
+  and `file` (it writes one `decisions.json` per cycle); these are not in
+  `requires_toolsets` because normal and heavy mode need neither.
 
 ## Workspace bootstrap
 

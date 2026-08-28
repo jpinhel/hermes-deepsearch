@@ -8,3 +8,7 @@ docs/VALIDATION.fr.md
 docs/superpowers/
 __pycache__/
 *.pyc
+deepsearch-watch/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
