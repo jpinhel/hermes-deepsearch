@@ -29,6 +29,9 @@ SEAL_AT = "2020-01-01T00:00:00Z"
 SEAL_LATER = "2020-01-01T00:05:00Z"
 WITHIN_RETENTION = "2020-01-05T00:00:00Z"
 PAST_RETENTION = "2020-01-12T00:00:00Z"
+# Two scheduled passes far enough apart that the first one's lease (T + 600 s
+# at T = 600) has expired by the time the second one asks for it.
+NEXT_PASS = "2020-01-01T00:25:00Z"
 # Used only to close a lease window mid-command; far past any real lease.
 FAR_FUTURE = "2031-01-01T00:00:00Z"
 
@@ -961,6 +964,71 @@ class TestCleanup(LaneCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(out["status"], "started")
         self.assertEqual(lane_row(self.wd, self.lane_id)[0], "sealed")
+
+
+# ------------------------------------------------------------------
+# A crash BEFORE ingest-extracts
+# ------------------------------------------------------------------
+
+class TestAbandonedLaneRecovery(LaneCase):
+    """The lane never left 'open': nobody ever called ingest-extracts for it.
+
+    This is the likeliest crash of the whole flow -- a watchdog or gateway
+    kill during delegation -- and spec section 4 is unconditional about what
+    the lane still owes afterwards: a revoked child token, a late
+    register-extract that fails, no admissible bytes, and a directory
+    lifecycle cleanup can actually reclaim.
+    """
+
+    def test_crash_before_ingest_seals_discards_and_reclaims(self):
+        self.register_files([b"alpha bytes", b"beta bytes"])
+        self._activate_topic_for_start_run()
+
+        # Pass N+1 fences the crashed run out and abandons its cycle.
+        with env(WATCH_STATE_NOW=SEAL_AT, HERMES_CRON_TIMEOUT="0"):
+            code, first = run_cli("start-run", "--workdir", self.wd)
+        self.assertEqual((code, first["status"]), (0, "started"), msg=first)
+        self.assertEqual(
+            db_query(self.wd, "SELECT run_status FROM cycles WHERE id = ?", (self.cycle_id,)),
+            [("abandoned",)],
+        )
+        seal_state, join_status, expected, token_hash, _ = lane_row(self.wd, self.lane_id)
+        self.assertEqual((seal_state, join_status), ("sealing", "unjoined"))
+        self.assertIsNone(token_hash)
+        self.assertEqual(json.loads(expected), ["extract-1.md", "extract-2.md"])
+
+        # The child token dies with the cycle, not one pass later.
+        code, late = register(self.wd, self.lane_token, "https://example.com/late")
+        self.assertEqual((code, late["code"]), (1, "lane_sealed"))
+
+        # Pass N+2's recovery finishes the seal: discarded, nothing snapshotted.
+        with env(WATCH_STATE_NOW=NEXT_PASS, HERMES_CRON_TIMEOUT="0"):
+            code, second = run_cli("start-run", "--workdir", self.wd)
+        self.assertEqual((code, second["status"]), (0, "started"), msg=second)
+        self.assertEqual(lane_row(self.wd, self.lane_id)[0], "discarded")
+        self.assertEqual(
+            [(row[3], row[4]) for row in extract_rows(self.wd)],
+            [("quarantined", "lane_unjoined")] * 2,
+        )
+        self.assertEqual(
+            db_query(self.wd, "SELECT COUNT(*) FROM cycle_extracts WHERE snapshot_z IS NOT NULL"),
+            [(0,)],
+        )
+        self.assertTrue(os.path.isdir(self.sealed))
+
+        # And the bytes belong to a cleanup unit rather than to nobody at all.
+        conn = watch_state.open_db(self.wd)
+        try:
+            with env(WATCH_STATE_NOW=PAST_RETENTION):
+                pending = watch_state.pending_cleanup(conn, self.wd)
+        finally:
+            conn.close()
+        self.assertEqual(pending["reclaimable_artifacts"], 1)
+        self.assertEqual(pending["reclaimable_bytes"], len(b"alpha bytes") + len(b"beta bytes"))
+
+        result = run_cleanup(self.wd, now=PAST_RETENTION)
+        self.assertEqual(result["deleted"], 1)
+        self.assertFalse(os.path.exists(self.sealed))
 
 
 # ------------------------------------------------------------------
