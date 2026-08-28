@@ -148,6 +148,13 @@ HERMES_SCRIPTS = {
 
 # Offsets, in seconds, from a pass's base instant. The whole ladder fits well
 # inside the 1200 second window start-run opens at +10.
+# What a scheduled pass passes for --scheduler-execution-id: whatever
+# delivery-preflight just reported as the running execution, which is where the
+# agent gets it in production (spec section 5.3). A test that needs the cycle
+# to claim a DIFFERENT execution -- the correlation cases -- passes an explicit
+# id instead, and None omits the flag the way an interactive bootstrap does.
+FROM_PREFLIGHT = object()
+
 STEP_PREFLIGHT = 0
 STEP_START = 10
 STEP_CHILD = 20
@@ -209,7 +216,7 @@ def run_watch_pass(
     preflight_fixture="ok",
     lane_status="joined_success",
     base=0,
-    execution_id=CURRENT_EXECUTION,
+    execution_id=FROM_PREFLIGHT,
     adopt_token=None,
     decide=None,
     watchdog="0",
@@ -239,11 +246,17 @@ def run_watch_pass(
             code, result.preflight = run_cli("delivery-preflight", "--workdir", workdir)
         assert code == 0, result.preflight
 
-        # 2. The lease. An interactive bootstrap has no scheduler execution to
-        #    record, so it passes execution_id=None and omits the flag.
+        # 2. The lease. The execution id comes from the preflight reply the
+        #    agent has in hand; an interactive bootstrap has no scheduler
+        #    execution at all, passes None, and omits the flag.
+        execution = (
+            result.preflight["current_execution_id"]
+            if execution_id is FROM_PREFLIGHT
+            else execution_id
+        )
         argv = ["start-run", "--workdir", workdir]
-        if execution_id is not None:
-            argv += ["--scheduler-execution-id", execution_id]
+        if execution is not None:
+            argv += ["--scheduler-execution-id", execution]
         if adopt_token is not None:
             argv += ["--adopt-token", adopt_token]
         with env(WATCH_STATE_NOW=at(base + STEP_START)):
@@ -660,7 +673,13 @@ class TestNominalPass(unittest.TestCase):
             self.assertEqual(
                 stat.S_IMODE(os.stat(passing.final["digest_path"]).st_mode), 0o600
             )
+            # And the id the cycle stored is the one the preflight reported,
+            # not a constant this driver invented: that correlation is the only
+            # thing that lets a later failed delivery name this exact digest.
             self.assertEqual(stored["scheduler_execution_id"], CURRENT_EXECUTION)
+            self.assertEqual(
+                stored["scheduler_execution_id"], passing.preflight["current_execution_id"]
+            )
 
             # The same line renders into the cycle delta, and [n] resolves.
             delta = read_text(
