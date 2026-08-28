@@ -1113,6 +1113,24 @@ def _start_run_body(conn, workdir, args, run_token, adopted, lifecycle, timeout)
     return result
 
 
+# Emitted by finalize-run when a lane of the finalized cycle was sealed
+# unjoined -- the shape a `status=dispatched` cron reply leaves behind (spec
+# section 5.2). It lives in the digest body rather than in the agent's prose so
+# the immutable digest_hash covers it and the response stays the file verbatim.
+COMPATIBILITY_WARNING_UNJOINED = (
+    "Compatibility warning: the delegation batch returned a background handle "
+    "(status=dispatched); this pass sealed its lane unjoined, recorded no "
+    "evidence, and will retry the topic on the next pass."
+)
+
+
+def _unjoined_lane(conn: sqlite3.Connection, cycle_id: int) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM cycle_lanes WHERE cycle_id = ? AND join_status = 'unjoined' LIMIT 1",
+        (cycle_id,),
+    ).fetchone() is not None
+
+
 def _write_digest(
     conn: sqlite3.Connection,
     workdir: str,
@@ -1126,11 +1144,15 @@ def _write_digest(
     Returns (absolute path, sha256 of the file bytes, body). The body is what
     the agent returns verbatim as its response in report mode.
 
-    A delivery warning is prepended to the body exactly once, even when the
-    cycle is otherwise quiet (spec section 5.3). The file is written through
-    the same atomic temp+rename writer as the rendered views: a short write
-    would otherwise leave a truncated digest whose stored digest_hash no
-    longer describes it, and the digest is immutable.
+    Two warnings can precede the findings block, each at most once. The
+    compatibility warning describes THIS pass's unjoined lane; the delivery
+    warning describes the PREVIOUS pass's delivery and therefore comes first,
+    even when this cycle is otherwise quiet (spec sections 5.2 and 5.3).
+
+    The file is written through the same atomic temp+rename writer as the
+    rendered views: a short write would otherwise leave a truncated digest
+    whose stored digest_hash no longer describes it, and the digest is
+    immutable.
     """
     rows = conn.execute(
         "SELECT display_label, summary_line, citations FROM cycle_findings"
@@ -1145,6 +1167,8 @@ def _write_digest(
         )
     else:
         body = "No reportable findings."
+    if _unjoined_lane(conn, cycle_id):
+        body = f"{COMPATIBILITY_WARNING_UNJOINED}\n\n{body}"
     if warning:
         body = f"{warning}\n\n{body}"
     content = f"# Watch digest {run_id}\n\nGenerated {timestamp}\n\n{body}\n"
