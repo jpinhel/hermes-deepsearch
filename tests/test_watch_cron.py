@@ -58,6 +58,15 @@ URL_C = "https://harbour-board.example/dredging/2026"
 
 SUMMARY = "The island ferry route is watched for regulated fare and sailing changes."
 
+# The line finalize-run puts in the digest body when any lane of the finalized
+# cycle was sealed unjoined. Spelled out here on purpose: this suite is what
+# pins the wording, not a reference to the helper's own constant.
+COMPATIBILITY_WARNING = (
+    "Compatibility warning: the delegation batch returned a background handle "
+    "(status=dispatched); this pass sealed its lane unjoined, recorded no "
+    "evidence, and will retry the topic on the next pass."
+)
+
 
 # ------------------------------------------------------------------
 # The extracted pages, and the candidate each one supports
@@ -831,11 +840,20 @@ class TestDispatchedResult(unittest.TestCase):
             # inconclusive outcome may not collapse to [SILENT].
             self.assertEqual(passing.preflight["delivery"], "ok")
             self.assertEqual(passing.final["response_mode"], "report")
-            # The helper prepends no compatibility warning of its own: the
-            # digest carries committed findings and delivery warnings only,
-            # and the cron-compatibility line is the skill's to author on top
-            # of this response_text.
-            self.assertEqual(digest_body(passing), "No reportable findings.")
+            # The compatibility warning is the HELPER's, written into the
+            # digest body -- so the immutable digest_hash covers it and the
+            # agent still returns the file verbatim.
+            self.assertEqual(
+                digest_body(passing),
+                f"{COMPATIBILITY_WARNING}\n\nNo reportable findings.",
+            )
+            self.assertEqual(passing.final["response_text"], digest_body(passing))
+            digest = read_text(passing.final["digest_path"])
+            self.assertEqual(digest.count(COMPATIBILITY_WARNING), 1)
+            self.assertEqual(
+                cycle_row(workdir, passing.cycle_id)["digest_hash"],
+                hashlib.sha256(digest.encode("utf-8")).hexdigest(),
+            )
 
             # The audit trace records the discarded lane and nothing else.
             recorded = trace(workdir, passing.cycle_id)
@@ -881,6 +899,28 @@ class TestDispatchedResult(unittest.TestCase):
                 ("complete", "findings"),
             )
             self.assertEqual(counts(workdir)["facts"], before["facts"] + 1)
+
+
+    def test_dispatched_digest_orders_delivery_warning_first(self):
+        """Both warnings can land on the same digest. The delivery warning is
+        about the PREVIOUS pass and comes first; the compatibility warning is
+        about this one; the findings block stays last.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir, _, _ = bootstrap(tmp)
+            passing = run_watch_pass(
+                workdir, tmp, child_behavior=(), preflight_fixture="failed",
+                lane_status="unjoined", base=2000, decide=dispatched,
+            )
+            self.assertEqual(passing.final_code, 0, msg=passing.final)
+            self.assertEqual(passing.preflight["delivery"], "failed")
+            self.assertEqual(passing.final["response_mode"], "report")
+            self.assertEqual(
+                digest_body(passing),
+                f"{passing.preflight['warning']}\n\n{COMPATIBILITY_WARNING}"
+                "\n\nNo reportable findings.",
+            )
+            self.assertEqual(passing.final["response_text"], digest_body(passing))
 
 
 # ------------------------------------------------------------------
@@ -931,6 +971,9 @@ class TestOutcomeMatrix(unittest.TestCase):
                 ("failed", "inconclusive"),
                 msg="unjoined lane over a produced file",
             )
+            # The compatibility warning keys off join_status, so an unjoined
+            # lane carries it whatever the child left behind.
+            self.assertIn(COMPATIBILITY_WARNING, digest_body(row))
 
             # Row 3 -- the lane joined and every extract it returned is
             # invalid. Spec section 6: "Backend returned only invalid
@@ -965,6 +1008,8 @@ class TestOutcomeMatrix(unittest.TestCase):
                 msg="joined lane with nothing extract-worthy",
             )
             self.assertEqual(row.final["response_mode"], "silent")
+            # A joined lane never carries the warning, even with no extracts.
+            self.assertEqual(digest_body(row), "No reportable findings.")
 
             # Not one of the four rows touched canonical state.
             self.assertEqual(counts(workdir), before)
